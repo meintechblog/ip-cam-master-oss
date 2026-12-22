@@ -69,6 +69,7 @@ vi.mock('$lib/server/services/proxmox', () => ({
 vi.mock('$lib/server/services/ssh', () => ({
 	connectToProxmox: mockConnectToProxmox,
 	executeOnContainer: mockExecuteOnContainer,
+	runStaticScript: mockExecuteOnContainer,
 	pushFileToContainer: mockPushFileToContainer,
 	waitForContainerReady: mockWaitForContainerReady
 }));
@@ -282,8 +283,8 @@ describe('provisionBridge()', () => {
 		async () => {
 			// Return empty stdout for all IP poll attempts
 			mockExecuteOnContainer.mockImplementation(
-				async (_ssh: unknown, _vmid: unknown, cmd: string) => {
-					if (cmd === 'hostname -I') {
+				async (_ssh: unknown, _vmid: unknown, cmd: string | string[]) => {
+					if (Array.isArray(cmd) && cmd.join(' ') === 'hostname -I') {
 						return { stdout: '', stderr: '', code: 0 };
 					}
 					return { stdout: '', stderr: '', code: 0 };

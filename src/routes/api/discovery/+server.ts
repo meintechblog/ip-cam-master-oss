@@ -7,12 +7,10 @@ import {
 	discoverBambuDevices,
 	normalizeBambuModel
 } from '$lib/server/services/bambu-discovery';
-import { exec } from 'node:child_process';
-import { promisify } from 'node:util';
-import { writeFileSync, unlinkSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { parseScanParams, isIPv4, type ScanParams } from '$lib/server/services/discovery-params';
+import { basicFetch, hostUrl, isPrivateAddress, isValidHost } from '$lib/server/camera-http';
+import { parseScanParams, type ScanParams } from '$lib/server/services/discovery-params';
+import { forbiddenJson, isSameOrigin } from '$lib/server/same-origin';
+import { savedLoginsAllowed } from '$lib/server/services/credential-ref';
 
 // Fix common German umlaut replacements (Mobotix camera titles lack UTF-8)
 // Uses word-boundary-aware replacement to avoid false positives
@@ -34,10 +32,8 @@ function fixGermanUmlauts(name: string): string {
 	return name;
 }
 
-const execAsync = promisify(exec);
-
 // Read at most `limit` bytes of a response body (the <title> sits in the page head;
-// keeps memory bounded like the old curl/execAsync buffer did)
+// bounds memory even when the response is a stream)
 async function readHead(res: Response, limit = 64 * 1024): Promise<string> {
 	if (!res.body) return '';
 	const reader = res.body.getReader();
@@ -68,8 +64,16 @@ export interface DiscoveredCamera {
 	lanModeHint?: 'likely_on';
 }
 
-export const GET: RequestHandler = async ({ url }) => {
-	// subnet/start/end go into a bash script below: accept strict numeric values only
+/**
+ * the scan sends saved logins, so it is a POST
+ * with a same-origin check.
+ * Only Mobotix/Loxone logins are tried (Bambu rows hold an access code), and
+ * none without a session of this request (credential-ref.savedLoginsAllowed;
+ * the scan takes seconds, the login may be switched on meanwhile).
+ */
+export const POST: RequestHandler = async ({ url, request, locals }) => {
+	if (!isSameOrigin(request, url)) return forbiddenJson({ cameras: [], error: 'Nicht erlaubt' });
+	// Accept strict numeric subnet and range values.
 	let scan: ScanParams;
 	try {
 		scan = parseScanParams(url.searchParams);
@@ -83,83 +87,64 @@ export const GET: RequestHandler = async ({ url }) => {
 			(db.select().from(cameras).all() as any[]).map((c) => c.ip)
 		);
 
-		// Factored so the existing HTTP-probe scan can run in parallel with the
-		// SSDP listener via Promise.all. Behavior is preserved bit-for-bit from
-		// the pre-change code — only the surrounding wrapper is new.
 		const runExistingHttpScan = async (): Promise<DiscoveredCamera[]> => {
-			// Write scan script to temp file to avoid shell quoting issues
-			const scriptPath = join(tmpdir(), `ipcam-scan-${Date.now()}.sh`);
-			writeFileSync(scriptPath, `#!/bin/bash
-for ip in $(seq ${rangeStart} ${rangeEnd}); do
-  (
-    FULL="${subnet}.$ip"
-    RESP=$(curl -s --max-time 1 "http://$FULL/" 2>/dev/null | head -c 2000)
-    # Loxone Intercom: @VERSION 1.0.x in HTML (Audioserver is 2.x)
-    if echo "$RESP" | grep -q "@VERSION 1[.]0"; then
-      echo "loxone:$FULL"
-    else
-      # Mobotix: follow redirect, check for 'mobotix' in page
-      RESP_L=$(curl -s --max-time 1 -L "http://$FULL/" 2>/dev/null | head -c 2000)
-      if echo "$RESP_L" | grep -qi "mobotix"; then
-        # Check native ONVIF support (405 = endpoint exists, needs POST)
-        ONVIF_CODE=$(curl -s --max-time 1 -o /dev/null -w "%{http_code}" "http://$FULL/onvif/device_service" 2>/dev/null)
-        if [ "$ONVIF_CODE" = "405" ] || [ "$ONVIF_CODE" = "200" ]; then
-          echo "mobotix-onvif:$FULL"
-        else
-          echo "mobotix:$FULL"
-        fi
-      fi
-    fi
-  ) &
-done
-wait
-`, { mode: 0o755 });
-
-			const { stdout } = await execAsync(`bash ${scriptPath}`, {
-				timeout: 60000,
-				encoding: 'utf-8'
-			});
-
-			// Clean up
-			try { unlinkSync(scriptPath); } catch { /* ignore */ }
+			const discovered: DiscoveredCamera[] = [];
+			let next = rangeStart;
+			// Bound concurrent requests while retaining the existing scan range.
+			await Promise.all(Array.from({ length: Math.min(32, rangeEnd - rangeStart + 1) }, async () => {
+				while (next <= rangeEnd) {
+					const ip = `${subnet}.${next++}`;
+					if (!isValidHost(ip)) continue;
+					try {
+						const readPage = async (follow: boolean) => {
+							let target = hostUrl(ip, '/');
+							const signal = AbortSignal.timeout(1000);
+							for (let redirects = 0; redirects <= 10; redirects++) {
+								const res = await fetch(target, { redirect: 'manual', signal });
+								const location = res.headers.get('location');
+								if (follow && res.status >= 300 && res.status < 400 && location) {
+									await res.body?.cancel();
+									const url = new URL(location, target);
+									const hostname = url.hostname.replace(/^\[|\]$/g, '');
+									if (hostname !== ip || !isValidHost(hostname) || !['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('Invalid redirect');
+									target = url.href;
+									continue;
+								}
+								return readHead(res, 2000);
+							}
+							return '';
+						};
+						let type: DiscoveredCamera['type'];
+						if ((await readPage(false)).includes('@VERSION 1.0')) type = 'loxone';
+						else if (/mobotix/i.test(await readPage(true))) {
+							type = 'mobotix';
+							try {
+								const res = await fetch(hostUrl(ip, '/onvif/device_service'), { redirect: 'manual', signal: AbortSignal.timeout(1000) });
+								await res.body?.cancel();
+								if ([200, 405].includes(res.status)) type = 'mobotix-onvif';
+							} catch { /* retain HTTP detection */ }
+						} else continue;
+						discovered.push({ ip, type, alreadyOnboarded: onboarded.has(ip), name: null });
+					} catch { /* unreachable host */ }
+				}
+			}));
 
 			// Get saved credentials for name lookup
-			const savedCreds = (db.select().from(credentials).all() as any[])
+			const savedCreds = (savedLoginsAllowed(locals) ? (db.select().from(credentials).all() as any[]) : [])
+				.filter((c) => (c.type || 'mobotix') === 'mobotix')
 				.sort((a, b) => a.priority - b.priority)
 				.map((c) => { try { return { u: c.username, p: decrypt(c.password) }; } catch { return null; } })
 				.filter(Boolean) as { u: string; p: string }[];
-
-			const discovered: DiscoveredCamera[] = stdout
-				.trim()
-				.split('\n')
-				.filter(Boolean)
-				.map((line) => {
-					const colonIdx = line.indexOf(':');
-					const type = line.substring(0, colonIdx) as DiscoveredCamera['type'];
-					const ip = line.substring(colonIdx + 1);
-					return {
-						ip,
-						type,
-						alreadyOnboarded: onboarded.has(ip),
-						name: null as string | null
-					};
-				});
 
 			// Try to grab camera names using saved credentials
 			if (savedCreds.length > 0) {
 				await Promise.allSettled(
 					discovered.filter((c) => !c.alreadyOnboarded).map(async (cam) => {
-						if (!isIPv4(cam.ip)) return;
+						// saved logins only to private IP literals (the subnet is a request parameter).
+						if (!isValidHost(cam.ip) || !isPrivateAddress(cam.ip)) return;
 						for (const cred of savedCreds) {
 							try {
-								// fetch instead of a shell curl: credentials never reach a shell or the process list
-								const res = await fetch(`http://${cam.ip}/`, {
-									headers: {
-										Authorization: `Basic ${Buffer.from(`${cred.u}:${cred.p}`).toString('base64')}`
-									},
-									redirect: 'follow',
-									signal: AbortSignal.timeout(2000)
-								});
+								const res = await basicFetch(cam.ip, '/', cred.u, cred.p, 2000);
 								const html = await readHead(res);
 								const titleMatch = html.match(/<title>([^<]+)<\/title>/);
 								if (titleMatch) {
@@ -222,7 +207,7 @@ wait
 		});
 
 		return json({ cameras: merged });
-	} catch (err) {
-		return json({ cameras: [], error: err instanceof Error ? err.message : 'Scan failed' });
+	} catch {
+		return json({ cameras: [], error: 'Scan failed' }); // never the thrown text
 	}
 };

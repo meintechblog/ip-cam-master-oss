@@ -3,6 +3,7 @@ import { db } from '$lib/server/db/client';
 import { cameras } from '$lib/server/db/schema';
 import { eq } from 'drizzle-orm';
 import { decrypt } from '$lib/server/services/crypto';
+import { fetchContainerSnapshot } from '$lib/server/services/go2rtc';
 import { request as httpRequest } from 'node:http';
 
 const JPEG_HEADERS = { 'Content-Type': 'image/jpeg', 'Cache-Control': 'no-cache, no-store' };
@@ -12,20 +13,13 @@ function isJpeg(buf: Buffer): boolean {
 }
 
 /**
- * Fetch a JPEG frame from go2rtc's built-in frame API.
+ * Fetch a JPEG frame from go2rtc's built-in frame API, through the container's gateway.
  * Fast (~50ms) when the stream is warm, but can hang (>10s) on Mobotix
  * VAAPI transcode streams when no active consumer keeps the pipeline hot.
  */
 async function fetchGo2rtcFrame(containerIp: string, streamName: string): Promise<Buffer | null> {
-	try {
-		const frameUrl = `http://${containerIp}:1984/api/frame.jpeg?src=${streamName}`;
-		const res = await fetch(frameUrl, { signal: AbortSignal.timeout(5000) });
-		if (!res.ok) return null;
-		const buf = Buffer.from(await res.arrayBuffer());
-		return isJpeg(buf) ? buf : null;
-	} catch {
-		return null;
-	}
+	const buf = await fetchContainerSnapshot(containerIp, streamName);
+	return buf && isJpeg(buf) ? buf : null;
 }
 
 /**

@@ -374,4 +374,21 @@ describe('loadCatalog()', () => {
 		expect(cached.catalogByCamId[camId]).toHaveLength(3);
 		expect(typeof cached.lastDiscoveredAt).toBe('number');
 	});
+
+	it('carries listed metadata only: no stream link, no login column', async () => {
+		mockFetchBootstrap.mockResolvedValueOnce({
+			ok: true,
+			cameras: onlyCameras(firstPartyFixture as never[])
+		});
+		await discover();
+		memDbRef.sqlite!.exec(`
+			UPDATE protect_stream_catalog SET rtsp_url = 'rtsps://192.0.2.1:7441/AliasMarker', share_enabled = 1;
+			UPDATE cameras SET username = 'UserMarker', password = 'PwMarker', access_code = 'CodeMarker', rtsp_url = 'rtsp://RtspMarker'`);
+
+		const state = await loadCatalog();
+		expect(JSON.stringify(state)).not.toMatch(/Marker|rtsp/i);
+		expect(Object.keys(state.cams[0]).sort()).toEqual(['id', 'kind', 'mac', 'manufacturer', 'modelName', 'name', 'status']);
+		const [channel] = state.catalogByCamId[state.cams[0].id];
+		expect(Object.keys(channel).sort()).toEqual(['bitrate', 'codec', 'fps', 'height', 'quality', 'width']);
+	});
 });

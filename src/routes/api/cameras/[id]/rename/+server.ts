@@ -1,3 +1,4 @@
+import { remoteFile, containerId } from '$lib/server/remote-process';
 import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { db } from '$lib/server/db/client';
@@ -25,8 +26,11 @@ export const PUT: RequestHandler = async ({ params, request }) => {
 		try {
 			const hostname = `cam-${name.toLowerCase().replace(/[^a-z0-9]/g, '')}`;
 			const ssh = await connectToProxmox();
-			await ssh.execCommand(`pct set ${camera.vmid} -hostname ${hostname}`);
-			ssh.dispose();
+			try {
+				await remoteFile(ssh, ['pct', 'set', containerId(camera.vmid), '-hostname', hostname]);
+			} finally {
+				ssh.dispose();
+			}
 		} catch { /* LXC rename failed — not critical */ }
 	}
 

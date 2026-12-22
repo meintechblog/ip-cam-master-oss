@@ -8,7 +8,9 @@ const mockSaveSetting = vi.fn();
 const mockCompletePointer = vi.fn();
 
 vi.mock('$lib/server/services/settings', () => ({
-	saveSetting: (...args: unknown[]) => mockSaveSetting(...args)
+	saveSetting: (...args: unknown[]) => mockSaveSetting(...args),
+	// fixed text to the browser, detail only in the (redacted) server log
+	settingsErrorText: (_err: unknown, step: string) => `${step} fehlgeschlagen – Details im Server-Log`
 }));
 vi.mock('$lib/server/orchestration/protect-hub/wizard-state', () => ({
 	completePointer: () => mockCompletePointer()
@@ -43,7 +45,7 @@ describe('POST /api/protect-hub/wizard/complete (atomicity)', () => {
 		expect(res.status).toBe(500);
 		const body = await res.json();
 		expect(body.ok).toBe(false);
-		expect(body.error).toBe('db boom');
+		expect(body.error).toBe('Assistent abschließen fehlgeschlagen – Details im Server-Log');
 		expect(mockSaveSetting).toHaveBeenCalledTimes(1);
 		expect(mockCompletePointer).not.toHaveBeenCalled();
 	});
@@ -58,7 +60,7 @@ describe('POST /api/protect-hub/wizard/complete (atomicity)', () => {
 		expect(res.status).toBe(500);
 		const body = await res.json();
 		expect(body.ok).toBe(false);
-		expect(body.error).toBe('pointer write failed');
+		expect(body.error).toBe('Assistent abschließen fehlgeschlagen – Details im Server-Log');
 		// saveSetting was called — its effect (settings.protect_hub_enabled='true')
 		// is persisted; user retries `complete` → saveSetting is a no-op upsert,
 		// completePointer succeeds → pointer reaches terminal state.

@@ -4,16 +4,24 @@ import { saveCameraRecord } from '$lib/server/services/onboarding';
 import { db } from '$lib/server/db/client';
 import { cameras } from '$lib/server/db/schema';
 import { eq } from 'drizzle-orm';
+import { redactSecrets, resolveBasicCredential } from '$lib/server/services/credential-ref';
+import { forbiddenJson, isSameOrigin } from '$lib/server/same-origin';
 
-export const POST: RequestHandler = async ({ request }) => {
-	const { name, ip, username, password, width, height, fps, bitrate, vmid, cameraType } = await request.json();
+export const POST: RequestHandler = async ({ request, url, locals }) => {
+	if (!isSameOrigin(request, url)) return forbiddenJson({ success: false, error: 'Nicht erlaubt' }); // no-store
+	const body = (await request.json().catch(() => ({}))) as Record<string, any>;
+	const { name, ip, width, height, fps, bitrate, vmid, cameraType } = body;
 
-	if (!name || !ip || !username || !password || !vmid) {
+	if (!name || !ip || !vmid) {
 		return json(
-			{ success: false, error: 'Name, IP, Username, Passwort und VMID erforderlich' },
+			{ success: false, error: 'Name, IP und VMID erforderlich' },
 			{ status: 400 }
 		);
 	}
+	// typed login or saved login by credentialId (resolved here).
+	const cred = resolveBasicCredential(body, ip, locals); // saved login only for a private IP
+	if (!cred.ok) return json({ success: false, error: cred.error }, { status: cred.status });
+	const { username, password } = cred;
 
 	// Check for existing camera with same IP
 	const existing = db.select().from(cameras).where(eq(cameras.ip, ip)).get() as any;
@@ -39,7 +47,7 @@ export const POST: RequestHandler = async ({ request }) => {
 		return json({ success: true, cameraId });
 	} catch (err) {
 		return json(
-			{ success: false, error: err instanceof Error ? err.message : String(err) },
+			{ success: false, error: redactSecrets(err instanceof Error ? err.message : String(err), [password], [username]) },
 			{ status: 500 }
 		);
 	}

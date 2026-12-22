@@ -1,5 +1,5 @@
 import net from 'node:net';
-import { spawn } from 'node:child_process';
+import { checkRtsps } from '$lib/server/rtsps-check';
 import mqtt from 'mqtt';
 import { BAMBU_USERNAME } from './bambu-credentials';
 import { PRINTER_CAPABILITIES } from './bambu-discovery';
@@ -224,59 +224,7 @@ async function checkRtspsReal(
 	accessCode: string,
 	timeoutMs: number
 ): Promise<CheckOk | RtspsFail> {
-	// URL template confirmed working — H2C-FIELD-NOTES.md §Recommendations #2.
-	// Flags per same section. External SIGKILL wrapper because ffmpeg's
-	// own -timeout/-rw_timeout are version-dependent.
-	const url = `rtsps://${BAMBU_USERNAME}:${encodeURIComponent(accessCode)}@${ip}:322/streaming/live/1`;
-	return new Promise((resolve) => {
-		const proc = spawn('ffprobe', [
-			'-hide_banner',
-			'-loglevel',
-			'error',
-			'-rtsp_transport',
-			'tcp',
-			'-tls_verify',
-			'0',
-			'-i',
-			url
-		]);
-		let stderr = '';
-		let settled = false;
-		const finish = (r: CheckOk | RtspsFail): void => {
-			if (settled) return;
-			settled = true;
-			resolve(r);
-		};
-		proc.stderr.on('data', (b) => {
-			stderr += b.toString('utf8');
-		});
-		const timer = setTimeout(() => {
-			try {
-				proc.kill('SIGKILL');
-			} catch {
-				/* noop */
-			}
-			finish({ ok: false, reason: 'TIMEOUT' });
-		}, timeoutMs);
-		timer.unref();
-		proc.on('close', (code) => {
-			clearTimeout(timer);
-			if (code === 0) return finish({ ok: true });
-			const lower = stderr.toLowerCase();
-			if (lower.includes('401') || lower.includes('unauthorized')) {
-				return finish({ ok: false, reason: 'AUTH' });
-			}
-			if (lower.includes('connection refused') || lower.includes('econnrefused')) {
-				return finish({ ok: false, reason: 'REFUSED' });
-			}
-			// Unknown non-zero exit → treat as hang class (safer than AUTH).
-			finish({ ok: false, reason: 'TIMEOUT' });
-		});
-		proc.on('error', () => {
-			clearTimeout(timer);
-			finish({ ok: false, reason: 'TIMEOUT' });
-		});
-	});
+	return checkRtsps(ip, BAMBU_USERNAME, accessCode, timeoutMs);
 }
 
 async function checkMqttReal(

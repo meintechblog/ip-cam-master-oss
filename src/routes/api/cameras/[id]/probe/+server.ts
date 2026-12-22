@@ -4,10 +4,9 @@ import { db } from '$lib/server/db/client';
 import { cameras } from '$lib/server/db/schema';
 import { eq } from 'drizzle-orm';
 import { decrypt } from '$lib/server/services/crypto';
-import { exec } from 'node:child_process';
-import { promisify } from 'node:util';
+import { basicText, isValidHost } from '$lib/server/camera-http';
 
-const execAsync = promisify(exec);
+import { probeRtsp } from '$lib/server/camera-probe';
 
 // In-memory cache per camera (avoid hammering the camera)
 const cache = new Map<number, { data: any; ts: number }>();
@@ -25,6 +24,8 @@ export const GET: RequestHandler = async ({ params }) => {
 	const camera = db.select().from(cameras).where(eq(cameras.id, cameraId)).get() as any;
 	if (!camera) return json({ error: 'Camera not found' }, { status: 404 });
 
+	if (!isValidHost(camera.ip)) return json({ error: 'Invalid IP or hostname' }, { status: 400 });
+
 	let liveFps: number | null = null;
 	let maxFps: number | null = null;
 	let cameraModel: string | null = null;
@@ -34,12 +35,9 @@ export const GET: RequestHandler = async ({ params }) => {
 	try {
 		const password = decrypt(camera.password);
 
-		// Step 1: Get model + firmware FIRST (before ffprobe hogs the connection)
+		// Read model and firmware before opening the RTSP connection.
 		try {
-			const { stdout: html } = await execAsync(
-				`curl -s --basic -u "${camera.username}:${password}" "http://${camera.ip}/admin/version" --max-time 3`,
-				{ timeout: 5000, encoding: 'utf-8' }
-			);
+			const html = await basicText(camera.ip, '/admin/version', camera.username, password);
 			const tdMatches = html.match(/<td[^>]*>(.*?)<\/td>/gs) || [];
 			const tdTexts = tdMatches.map((td: string) => td.replace(/<[^>]+>/g, '').trim()).filter(Boolean);
 			if (tdTexts.length > 0 && tdTexts[0].includes('MOBOTIX')) {
@@ -49,16 +47,11 @@ export const GET: RequestHandler = async ({ params }) => {
 			if (fwEntry) firmwareVersion = fwEntry;
 		} catch { /* camera HTTP not reachable */ }
 
-		// Step 2: Live FPS via ffprobe (holds RTSP connection, blocks camera HTTP)
+		// SDP reports the advertised frame rate without decoding video frames.
 		try {
-			const { stdout: probeJson } = await execAsync(
-				`timeout 4 ffprobe -v quiet -print_format json -show_entries stream=nb_read_frames -count_frames -read_intervals "%+2" -select_streams v -rtsp_transport tcp "rtsp://${camera.username}:${password}@${camera.ip}:554${camera.streamPath || '/stream0/mobotix.mjpeg'}"`,
-				{ timeout: 6000, encoding: 'utf-8' }
-			);
-			const probeData = JSON.parse(probeJson);
-			const frames = parseInt(probeData.streams?.[0]?.nb_read_frames || '0');
-			if (frames > 0) liveFps = Math.round(frames / 2);
-		} catch { /* ffprobe not available or timeout */ }
+			const probe = await probeRtsp(camera.ip, camera.streamPath || '/stream0/mobotix.mjpeg', camera.username, password);
+			liveFps = probe.fps;
+		} catch { /* Keep the existing nullable probe response on failure. */ }
 
 		// Configured FPS
 		maxFps = camera.fps;

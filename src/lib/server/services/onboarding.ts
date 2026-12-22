@@ -1,9 +1,14 @@
+import { remoteFile } from '$lib/server/remote-process';
+import { basicText, isValidHost } from '$lib/server/camera-http';
+import { probeRtsp } from '$lib/server/camera-probe';
+import { isIP } from 'node:net';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { connectToProxmox, executeOnContainer, pushFileToContainer, waitForContainerReady } from './ssh';
-import { generateGo2rtcConfig, generateGo2rtcConfigLoxone, generateGo2rtcConfigBambu, generateGo2rtcConfigBambuA1, generateSystemdUnit, getInstallCommands, checkStreamHealth, getOnvifInstallCommands, generateOnvifConfig, generateOnvifSystemdUnit, generateNginxConfig, getNginxInstallCommands, getOnvifAudioPatch, getOnvifSoapPatch, type RtspAuth } from './go2rtc';
+import { connectToProxmox, executeOnContainer, runStaticScript, pushFileToContainer, waitForContainerReady } from './ssh';
+import { generateGo2rtcConfig, generateGo2rtcConfigLoxone, generateGo2rtcConfigBambu, generateGo2rtcConfigBambuA1, generateSystemdUnit, getInstallCommands, checkStreamHealth, getOnvifInstallCommands, generateOnvifConfig, generateOnvifSystemdUnit, generateNginxConfig, getNginxInstallCommands, getOnvifAudioPatch, getOnvifSoapPatch, getOnvifGatewayPatch, type RtspAuth } from './go2rtc';
 import { createContainer, startContainer, getTemplateVmid, cloneFromTemplate, createTemplateFromContainer } from './proxmox';
 import { encrypt, decrypt } from './crypto';
+import { cameraSecrets, redactSecrets } from './credential-ref';
 import { db } from '$lib/server/db/client';
 import { cameras } from '$lib/server/db/schema';
 import { eq, sql } from 'drizzle-orm';
@@ -18,142 +23,84 @@ import { CAMERA_STATUS } from '$lib/types';
  */
 export const BAMBU_ADOPTION_USERNAME = 'bambu';
 
+type RtspLoginSource = {
+	cameraType: string;
+	rtspAuthEnabled?: boolean;
+	username: string;
+	password: string;
+	accessCode?: string | null;
+	serialNumber?: string | null;
+};
+
 /**
- * Build RTSP auth credentials for a camera's go2rtc server, if opt-in is active.
+ * RTSP login every container's go2rtc is set up with (mandatory: it
+ * is needed to publish into the stream, not only to watch).
  * - Mobotix/Loxone: camera.username + decrypt(camera.password)
  * - Bambu: constant "bambu" + decrypt(camera.access_code)
  *   (the access code is the actual secret; a short, shared username keeps
  *   the Protect adoption dialog fast to type)
  *
- * Returns undefined when rtsp_auth_enabled is false or required fields are
- * missing, so the generator emits an unauthenticated go2rtc.yaml (legacy
- * behavior) without risking a broken deploy.
+ * Throws when the camera has no login, so a setup stops instead of going without.
  */
-export function buildRtspAuth(
-	camera: {
-		cameraType: string;
-		rtspAuthEnabled?: boolean;
-		username: string;
-		password: string;
-		accessCode?: string | null;
-		serialNumber?: string | null;
+export function requireRtspAuth(camera: RtspLoginSource): RtspAuth {
+	const bambu = camera.cameraType === 'bambu';
+	const username = bambu ? BAMBU_ADOPTION_USERNAME : camera.username;
+	const secret = bambu ? camera.accessCode : camera.password;
+	const password = secret ? decrypt(secret) : '';
+	if (!username || !password) {
+		throw new Error(
+			bambu
+				? 'Zu dieser Kamera ist kein Access Code gespeichert'
+				: 'Zu dieser Kamera sind Benutzername und Passwort nicht vollständig gespeichert'
+		);
 	}
-): RtspAuth | undefined {
-	if (!camera.rtspAuthEnabled) return undefined;
-
-	if (camera.cameraType === 'bambu') {
-		if (!camera.accessCode) return undefined;
-		return { username: BAMBU_ADOPTION_USERNAME, password: decrypt(camera.accessCode) };
-	}
-
-	if (!camera.username || !camera.password) return undefined;
-	return { username: camera.username, password: decrypt(camera.password) };
+	return { username, password };
 }
 
 /**
- * Tests connectivity to a Mobotix camera by probing its RTSP stream via ffprobe over SSH.
+ * Login for reading a container's stream. `rtsp_auth_enabled` states what the container
+ * runs with; false gives undefined.
+ */
+export function buildRtspAuth(camera: RtspLoginSource): RtspAuth | undefined {
+	return camera.rtspAuthEnabled ? requireRtspAuth(camera) : undefined;
+}
+
+/**
+ * Tests a Mobotix camera from the application host without process arguments containing credentials.
  */
 export async function testMobotixConnection(
 	ip: string,
 	username: string,
 	password: string
 ): Promise<{ success: boolean; resolution?: string; fps?: number; streamPath?: string; cameraModel?: string; error?: string }> {
-	const ssh = await connectToProxmox();
-
+	if (!isValidHost(ip)) return { success: false, error: 'Invalid IP or hostname' };
+	let cameraModel: string | undefined;
 	try {
-		// Detect camera model from /admin/version (e.g. "MOBOTIX S15D-Sec")
-		let cameraModel: string | undefined;
+		const html = await basicText(ip, '/admin/version', username, password);
+		const tdTexts = (html.match(/<td[^>]*>(.*?)<\/td>/gs) || [])
+			.map((td) => td.replace(/<[^>]+>/g, '').trim()).filter(Boolean);
+		if (tdTexts[0]?.includes('MOBOTIX')) cameraModel = tdTexts[0];
+	} catch { /* optional model information */ }
+
+	const primaryPath = '/stream0/mobotix.mjpeg';
+	let error = 'Camera not reachable on RTSP port 554';
+	for (const path of [primaryPath, '/mobotix.mjpeg']) {
 		try {
-			const versionResult = await ssh.execCommand(
-				`curl -s --basic -u "${username}:${password}" "http://${ip}/admin/version" --max-time 3`
-			);
-			const tdMatches = (versionResult.stdout || '').match(/<td[^>]*>(.*?)<\/td>/gs) || [];
-			const tdTexts = tdMatches.map((td: string) => td.replace(/<[^>]+>/g, '').trim()).filter(Boolean);
-			if (tdTexts.length > 0 && tdTexts[0].includes('MOBOTIX')) {
-				cameraModel = tdTexts[0]; // e.g. "MOBOTIX S15D-Sec"
+			const probe = await probeRtsp(ip, path, username, password);
+			let resolution = probe.resolution;
+			if (!resolution) {
+				try {
+					const configText = await basicText(ip, '/control/control?read&section=general&framerate100&customsize', username, password);
+					resolution = configText.match(/customsize=(\d+x\d+)/)?.[1];
+				} catch { /* Resolution is optional after successful authentication. */ }
 			}
-		} catch { /* optional */ }
-
-		// Try primary stream path
-		const primaryPath = '/stream0/mobotix.mjpeg';
-		const probeCmd = `ffprobe -v quiet -print_format json -show_streams -timeout 5000000 rtsp://${username}:${password}@${ip}:554${primaryPath} 2>&1 || echo PROBE_FAILED`;
-
-		const result = await ssh.execCommand(probeCmd);
-
-		if (result.stdout && !result.stdout.includes('PROBE_FAILED')) {
-			const parsed = parseProbeResult(result.stdout);
-			if (parsed) {
-				return { success: true, ...parsed, streamPath: primaryPath, cameraModel };
-			}
+			return { success: true, resolution, fps: probe.fps ?? undefined, streamPath: path, cameraModel };
+		} catch (cause) {
+			error = cause instanceof Error ? cause.message : 'RTSP stream check failed';
+			if (error === 'RTSP authentication failed') return { success: false, error };
 		}
-
-		// Try alternate path
-		const altPath = '/mobotix.mjpeg';
-		const altCmd = `ffprobe -v quiet -print_format json -show_streams -timeout 5000000 rtsp://${username}:${password}@${ip}:554${altPath} 2>&1 || echo PROBE_FAILED`;
-
-		const altResult = await ssh.execCommand(altCmd);
-
-		if (altResult.stdout && !altResult.stdout.includes('PROBE_FAILED')) {
-			const parsed = parseProbeResult(altResult.stdout);
-			if (parsed) {
-				return { success: true, ...parsed, streamPath: altPath, cameraModel };
-			}
-		}
-
-		// Fallback: TCP connect test to port 554 + read config from Mobotix HTTP API
-		const tcpCmd = `timeout 3 bash -c 'echo > /dev/tcp/${ip}/554' 2>/dev/null && echo REACHABLE || echo UNREACHABLE`;
-		const tcpResult = await ssh.execCommand(tcpCmd);
-
-		if (tcpResult.stdout?.includes('REACHABLE')) {
-			// Read resolution + FPS from Mobotix config API
-			let resolution: string | undefined;
-			let fps: number | undefined;
-			try {
-				const configResult = await ssh.execCommand(
-					`curl -s --basic -u "${username}:${password}" "http://${ip}/control/control?read&section=general&framerate100&customsize" --max-time 3`
-				);
-				const configText = configResult.stdout || '';
-				const sizeMatch = configText.match(/customsize=(\d+x\d+)/);
-				if (sizeMatch) resolution = sizeMatch[1];
-				const fpsMatch = configText.match(/framerate100=(\d+)/);
-				if (fpsMatch) fps = parseInt(fpsMatch[1]) / 100;
-			} catch { /* ignore */ }
-
-			return {
-				success: true,
-				resolution,
-				fps,
-				streamPath: primaryPath,
-				cameraModel
-			};
-		}
-
-		return { success: false, error: 'Camera not reachable on RTSP port 554' };
-	} finally {
-		ssh.dispose();
 	}
-}
-
-function parseProbeResult(stdout: string): { resolution?: string; fps?: number } | null {
-	try {
-		const data = JSON.parse(stdout);
-		const videoStream = data.streams?.find((s: { codec_type: string }) => s.codec_type === 'video');
-		if (!videoStream) return null;
-
-		const resolution = videoStream.width && videoStream.height
-			? `${videoStream.width}x${videoStream.height}`
-			: undefined;
-
-		let fps: number | undefined;
-		if (videoStream.r_frame_rate) {
-			const parts = videoStream.r_frame_rate.split('/');
-			fps = parts.length === 2 ? Math.round(parseInt(parts[0]) / parseInt(parts[1])) : parseInt(parts[0]);
-		}
-
-		return { resolution, fps };
-	} catch {
-		return null;
-	}
+	return { success: false, error };
 }
 
 /**
@@ -251,9 +198,9 @@ export async function createCameraContainer(
 		const templateFile = '/var/lib/vz/template/cache/debian-13-standard_13.1-2_amd64.tar.zst';
 		const sshCheck = await connectToProxmox();
 		try {
-			const { stdout } = await sshCheck.execCommand(`test -f ${templateFile} && echo exists`);
-			if (!stdout?.includes('exists')) {
-				await sshCheck.execCommand(`pveam download local debian-13-standard_13.1-2_amd64.tar.zst`);
+			const { code } = await remoteFile(sshCheck, ['test', '-f', templateFile]);
+			if (code !== 0) {
+				await remoteFile(sshCheck, ['pveam', 'download', 'local', 'debian-13-standard_13.1-2_amd64.tar.zst']);
 			}
 		} finally {
 			sshCheck.dispose();
@@ -279,7 +226,7 @@ export async function createCameraContainer(
 		// Wait for DHCP IP assignment (may take a few seconds after container is ready)
 		let containerIp = '';
 		for (let i = 0; i < 15; i++) {
-			const ipResult = await executeOnContainer(ssh, camera.vmid, 'hostname -I');
+			const ipResult = await executeOnContainer(ssh, camera.vmid, ['hostname', '-I']);
 			containerIp = ipResult.stdout.trim().split(/\s+/)[0];
 			if (containerIp && containerIp.startsWith('192.168.')) break;
 			await new Promise(r => setTimeout(r, 2000));
@@ -314,13 +261,13 @@ export async function configureNginx(cameraId: number): Promise<void> {
 	try {
 		const nginxCmds = getNginxInstallCommands();
 		for (const cmd of nginxCmds) {
-			await executeOnContainer(ssh, camera.vmid, cmd);
+			await runStaticScript(ssh, camera.vmid, cmd);
 		}
 
 		const decryptedPassword = decrypt(camera.password);
 		const nginxConfig = generateNginxConfig(camera.ip, camera.username, decryptedPassword);
 		await pushFileToContainer(ssh, camera.vmid, nginxConfig, '/etc/nginx/nginx.conf');
-		await executeOnContainer(ssh, camera.vmid, 'systemctl restart nginx');
+		await executeOnContainer(ssh, camera.vmid, ['systemctl', 'restart', 'nginx']);
 	} finally {
 		ssh.dispose();
 	}
@@ -329,8 +276,14 @@ export async function configureNginx(cameraId: number): Promise<void> {
 /**
  * Installs go2rtc in the container, deploys config and systemd unit, starts the service.
  */
-export async function configureGo2rtc(cameraId: number, skipInstall = false): Promise<void> {
+/**
+ * `refreshOnly`: rewrite go2rtc.yaml + unit for an existing container (e.g. a
+ * new Bambu access code) and restart go2rtc only if it is running, so an
+ * adaptive-idle printer stays dormant; the camera status is left unchanged.
+ */
+export async function configureGo2rtc(cameraId: number, skipInstall = false, refreshOnly = false): Promise<void> {
 	const camera = getCameraById(cameraId);
+	const rtspAuth = requireRtspAuth(camera);
 	const ssh = await connectToProxmox();
 
 	try {
@@ -343,15 +296,9 @@ export async function configureGo2rtc(cameraId: number, skipInstall = false): Pr
 		if (!skipInstall) {
 			const installCmds = getInstallCommands(isBambuA1);
 			for (const cmd of installCmds) {
-				await executeOnContainer(ssh, camera.vmid, cmd);
+				await runStaticScript(ssh, camera.vmid, cmd);
 			}
 		}
-
-		// RTSP-auth creds for the go2rtc rtsp: block, when opted-in on the camera.
-		// Mobotix/Loxone reuse the camera's own HTTP credentials; Bambu uses
-		// serial_number as user + access_code as password (matches the flow the
-		// user expects in Protect's adoption dialog).
-		const rtspAuth = buildRtspAuth(camera);
 
 		let yamlContent: string;
 
@@ -379,7 +326,7 @@ export async function configureGo2rtc(cameraId: number, skipInstall = false): Pr
 					resolve(process.cwd(), 'lxc-assets/a1-transcode.sh'),
 					'utf8'
 				);
-				await executeOnContainer(ssh, camera.vmid, 'mkdir -p /opt/ipcm');
+				await executeOnContainer(ssh, camera.vmid, ['mkdir', '-p', '/opt/ipcm']);
 				await pushFileToContainer(
 					ssh,
 					camera.vmid,
@@ -392,11 +339,11 @@ export async function configureGo2rtc(cameraId: number, skipInstall = false): Pr
 					transcodeSh,
 					'/opt/ipcm/a1-transcode.sh'
 				);
-				// Shell wrapper must be executable — pushFileToContainer uses mode 644.
+				// The private uploaded wrapper also needs its executable bit.
 				await executeOnContainer(
 					ssh,
 					camera.vmid,
-					'chmod +x /opt/ipcm/a1-transcode.sh'
+					['chmod', '+x', '/opt/ipcm/a1-transcode.sh']
 				);
 
 				yamlContent = generateGo2rtcConfigBambuA1({
@@ -405,6 +352,10 @@ export async function configureGo2rtc(cameraId: number, skipInstall = false): Pr
 					accessCode,
 					rtspAuth
 				});
+				if (accessCode.length !== 8 || !/^[0-9]{8}$/.test(accessCode)) throw new Error('A1 access code must be exactly 8 digits');
+				if (!isValidHost(camera.ip) || isIP(camera.ip) !== 4) throw new Error('A1 printer IP must be IPv4 dotted-quad');
+				await pushFileToContainer(ssh, camera.vmid,
+					`A1_ACCESS_CODE=${accessCode}\nA1_PRINTER_IP=${camera.ip}\n`, '/etc/go2rtc/a1.env');
 			} else {
 				// H2C / O1C2 / H2D / X1C / P1S / null (pre-Phase-18 rows assume H2C):
 				// existing RTSPS:322 path with rtspx:// (skips TLS verify on self-signed).
@@ -444,25 +395,29 @@ export async function configureGo2rtc(cameraId: number, skipInstall = false): Pr
 
 		await pushFileToContainer(ssh, camera.vmid, yamlContent, '/etc/go2rtc/go2rtc.yaml');
 
-		// Phase 18 / CR-02: Bambu go2rtc.yaml carries the decrypted access code
-		// in two places (exec env var + rtsp password block). pushFileToContainer
-		// leaves files at mode 644, so any non-root process inside the LXC could
-		// read it. Lock to 600. The container is minimal-privilege (root + go2rtc
-		// systemd unit runs as root), so 600 keeps the secret on disk without
-		// breaking the service. Mobotix/Loxone configs carry only the camera
-		// password which is already exposed via the RTSP URL in the file — still
-		// worth hardening as a follow-up but out of scope for this fix.
+		// Uploaded configuration files are private; retain explicit permissions on Bambu configs.
 		if (camera.cameraType === 'bambu') {
-			await executeOnContainer(ssh, camera.vmid, 'chmod 600 /etc/go2rtc/go2rtc.yaml');
+			await executeOnContainer(ssh, camera.vmid, ['chmod', '600', '/etc/go2rtc/go2rtc.yaml']);
 		}
 
 		const unitContent = generateSystemdUnit();
 		await pushFileToContainer(ssh, camera.vmid, unitContent, '/etc/systemd/system/go2rtc.service');
 
-		await executeOnContainer(ssh, camera.vmid, 'systemctl daemon-reload && systemctl enable go2rtc && systemctl restart go2rtc');
+		if (refreshOnly) {
+			await runStaticScript(ssh, camera.vmid, 'systemctl daemon-reload && systemctl try-restart go2rtc');
+			if (!camera.rtspAuthEnabled) {
+				db.update(cameras)
+					.set({ rtspAuthEnabled: true, updatedAt: new Date().toISOString() })
+					.where(eq(cameras.id, cameraId))
+					.run();
+			}
+			return;
+		}
+
+		await runStaticScript(ssh, camera.vmid, 'systemctl daemon-reload && systemctl enable go2rtc && systemctl restart go2rtc');
 
 		db.update(cameras)
-			.set({ status: CAMERA_STATUS.GO2RTC_CONFIGURED, updatedAt: new Date().toISOString() })
+			.set({ status: CAMERA_STATUS.GO2RTC_CONFIGURED, rtspAuthEnabled: true, updatedAt: new Date().toISOString() })
 			.where(eq(cameras.id, cameraId))
 			.run();
 	} finally {
@@ -472,8 +427,10 @@ export async function configureGo2rtc(cameraId: number, skipInstall = false): Pr
 
 /**
  * Installs ONVIF server in the container, generates config, patches device naming, starts service.
+ * `refreshOnly` (see refreshContainerSetup): keep the device UUID UniFi Protect adopted
+ * and leave the camera status unchanged.
  */
-export async function configureOnvif(cameraId: number, skipInstall = false): Promise<void> {
+export async function configureOnvif(cameraId: number, skipInstall = false, refreshOnly = false): Promise<void> {
 	const camera = getCameraById(cameraId);
 	const ssh = await connectToProxmox();
 
@@ -482,15 +439,20 @@ export async function configureOnvif(cameraId: number, skipInstall = false): Pro
 		if (!skipInstall) {
 			const onvifCmds = getOnvifInstallCommands();
 			for (const cmd of onvifCmds) {
-				await executeOnContainer(ssh, camera.vmid, cmd);
+				await runStaticScript(ssh, camera.vmid, cmd);
 			}
 		}
 
 		// Get container MAC address and generate UUID
-		const macResult = await executeOnContainer(ssh, camera.vmid, "ip link show eth0 | grep ether | awk '{print $2}'");
+		const macResult = await runStaticScript(ssh, camera.vmid, "ip link show eth0 | grep ether | awk '{print $2}'");
 		const mac = macResult.stdout.trim() || 'bc:24:11:00:00:01';
-		const uuidResult = await executeOnContainer(ssh, camera.vmid, 'cat /proc/sys/kernel/random/uuid');
-		const uuid = uuidResult.stdout.trim();
+		const adopted = refreshOnly
+			? (await executeOnContainer(ssh, camera.vmid, ['cat', '/root/onvif-server/config.yaml'])).stdout
+					.match(/^ {4}uuid: ([0-9a-fA-F-]{36})[ \t]*$/m)?.[1]
+			: undefined;
+		if (refreshOnly && !adopted) throw new Error('ONVIF-Kennung im Container nicht gefunden');
+		const uuid =
+			adopted ?? (await executeOnContainer(ssh, camera.vmid, ['cat', '/proc/sys/kernel/random/uuid'])).stdout.trim();
 
 		// Patch onvif-server.js for UniFi Protect (Manufacturer, Model, ONVIF name)
 		// IMPORTANT: ONVIF discovery name must NOT contain spaces (gets truncated by Protect)
@@ -523,13 +485,11 @@ export async function configureOnvif(cameraId: number, skipInstall = false): Pro
 		} else if (isBambu) {
 			// Bambu H2C reports DevModel=O1C2 in SSDP (field-notes ground truth)
 			onvifName = 'BambuLabH2C';
-		} else {
+		} else if (!refreshOnly) {
 			try {
 				const pw = decrypt(camera.password);
-				const versionResult = await ssh.execCommand(
-					`curl -s --basic -u "${camera.username}:${pw}" "http://${camera.ip}/admin/version" --max-time 3`
-				);
-				const tdMatches = (versionResult.stdout || '').match(/<td[^>]*>(.*?)<\/td>/gs) || [];
+				const versionHtml = await basicText(camera.ip, '/admin/version', camera.username, pw);
+				const tdMatches = versionHtml.match(/<td[^>]*>(.*?)<\/td>/gs) || [];
 				const tdTexts = tdMatches.map((td: string) => td.replace(/<[^>]+>/g, '').trim()).filter(Boolean);
 				if (tdTexts.length > 0 && tdTexts[0].includes('MOBOTIX')) {
 					// "MOBOTIX S15D-Sec" → "MobotixS15D"
@@ -544,22 +504,29 @@ export async function configureOnvif(cameraId: number, skipInstall = false): Pro
 		}
 		// Use regex patterns so sed works on both fresh installs (Cardinal placeholders)
 		// AND cloned templates (which already have the previous camera's values)
-		await executeOnContainer(ssh, camera.vmid,
-			`sed -i "s/[A-Za-z0-9]*HqCameraConfiguration/${safeName}HqCameraConfiguration/g; s/[A-Za-z0-9]*LqCameraConfiguration/${safeName}LqCameraConfiguration/g; s/Manufacturer: '[^']*'/Manufacturer: '${manufacturer}'/g; s/Model: '[^']*'/Model: '${model}'/g; s|onvif://www.onvif.org/name/[A-Za-z0-9]*|onvif://www.onvif.org/name/${onvifName}|g" /root/onvif-server/src/onvif-server.js`
+		// An adopted device keeps the names it has (refreshOnly).
+		if (!refreshOnly) await executeOnContainer(ssh, camera.vmid,
+			['sed', '-i', `s/[A-Za-z0-9]*HqCameraConfiguration/${safeName}HqCameraConfiguration/g; s/[A-Za-z0-9]*LqCameraConfiguration/${safeName}LqCameraConfiguration/g; s/Manufacturer: '[^']*'/Manufacturer: '${manufacturer}'/g; s/Model: '[^']*'/Model: '${model}'/g; s|onvif://www.onvif.org/name/[A-Za-z0-9]*|onvif://www.onvif.org/name/${onvifName.replace(/[^a-zA-Z0-9]/g, '')}|g`, '/root/onvif-server/src/onvif-server.js']
 		);
 
 		// Patch ONVIF server to advertise audio (G.711 mulaw) — only for Mobotix (has audio on RTSP)
 		// Loxone Intercom and Bambu H2C have no audio stream, so we skip the audio patch
 		if (!isLoxone && !isBambu) {
 			await pushFileToContainer(ssh, camera.vmid, getOnvifAudioPatch(), '/tmp/patch-onvif-audio.js');
-			await executeOnContainer(ssh, camera.vmid, 'node /tmp/patch-onvif-audio.js');
+			await executeOnContainer(ssh, camera.vmid, ['node', '/tmp/patch-onvif-audio.js']);
 		}
 
 		// Replace node-soap's broken WSDL handling with a custom SOAP responder.
 		// Without this patch, Protect's adoption SOAP calls get 500 responses
 		// and credential validation fails. Safe for all camera types.
 		await pushFileToContainer(ssh, camera.vmid, getOnvifSoapPatch(), '/tmp/patch-onvif-soap.js');
-		await executeOnContainer(ssh, camera.vmid, 'node /tmp/patch-onvif-soap.js');
+		await executeOnContainer(ssh, camera.vmid, ['node', '/tmp/patch-onvif-soap.js']);
+
+		// ports 8556/8580 through the gateway instead of raw localhost proxies.
+		const gateway = readFileSync(resolve(process.cwd(), 'lxc-assets/onvif-gateway.cjs'), 'utf8');
+		await pushFileToContainer(ssh, camera.vmid, gateway, '/root/onvif-server/src/gateway.cjs');
+		await pushFileToContainer(ssh, camera.vmid, getOnvifGatewayPatch(), '/tmp/patch-onvif-gateway.js');
+		await executeOnContainer(ssh, camera.vmid, ['node', '/tmp/patch-onvif-gateway.js']);
 
 		// Generate and push ONVIF config
 		const onvifConfig = generateOnvifConfig({
@@ -580,14 +547,15 @@ MAC=$(ip link show eth0 | grep ether | awk '{print $2}')
 sed -i "s/mac: .*/mac: $MAC/" /root/onvif-server/config.yaml
 `;
 		await pushFileToContainer(ssh, camera.vmid, updateMacScript, '/root/onvif-server/update-mac.sh');
-		await executeOnContainer(ssh, camera.vmid, 'chmod +x /root/onvif-server/update-mac.sh');
+		await executeOnContainer(ssh, camera.vmid, ['chmod', '+x', '/root/onvif-server/update-mac.sh']);
 
 		// Generate and push ONVIF systemd unit
 		const onvifUnit = generateOnvifSystemdUnit();
 		await pushFileToContainer(ssh, camera.vmid, onvifUnit, '/etc/systemd/system/onvif-server.service');
 
 		// Enable and start ONVIF server
-		await executeOnContainer(ssh, camera.vmid, 'systemctl daemon-reload && systemctl enable onvif-server && systemctl restart onvif-server');
+		await runStaticScript(ssh, camera.vmid, 'systemctl daemon-reload && systemctl enable onvif-server && systemctl restart onvif-server');
+		if (refreshOnly) return;
 
 		// Update status
 		db.update(cameras)
@@ -602,8 +570,11 @@ sed -i "s/mac: .*/mac: $MAC/" /root/onvif-server/config.yaml
 			if (!existingTemplate) {
 				console.log(`[template] Creating base template from container ${camera.vmid}...`);
 				// Fire-and-forget — don't block the onboarding response
-				createTemplateFromContainer(camera.vmid).catch(err =>
-					console.error('[template] Failed to create template:', err)
+				// name and redacted message only, never the raw error.
+				createTemplateFromContainer(camera.vmid).catch((err: unknown) =>
+					console.error(
+						`[template] Failed to create template: ${err instanceof Error ? `${err.name}: ${redactSecrets(err.message, cameraSecrets(camera), [camera.username || 'admin', 'bambu', 'bblp'])}` : 'error'}`
+					)
 				);
 			}
 		}
@@ -613,7 +584,20 @@ sed -i "s/mac: .*/mac: $MAC/" /root/onvif-server/config.yaml
 }
 
 /**
- * Verifies the go2rtc stream is healthy via the HTTP API.
+ * Brings an existing container to the configuration of this version: same
+ * stream, login and device UUID, so UniFi Protect keeps the camera. A container from
+ * before the mandatory login gets one; Protect then needs the camera added again. go2rtc and the
+ * ONVIF server restart, the picture is gone for some seconds. The ONVIF server goes
+ * first: its snapshot and RTSP ports work with the old go2rtc configuration as well.
+ */
+export async function refreshContainerSetup(cameraId: number): Promise<void> {
+	requireRtspAuth(getCameraById(cameraId)); // no login stored: stop before the first change
+	await configureOnvif(cameraId, true, true);
+	await configureGo2rtc(cameraId, true, true);
+}
+
+/**
+ * Verifies the go2rtc stream is healthy via RTSP DESCRIBE.
  */
 export async function verifyStream(
 	cameraId: number
@@ -627,10 +611,13 @@ export async function verifyStream(
 		};
 	}
 
-	// Retry up to 6 times (30s total) — go2rtc/ONVIF may still be starting
+	// RTSP DESCRIBE against go2rtc :8554 needs the credentials of its rtsp: block.
+	const rtspAuth = buildRtspAuth(camera);
+	// Up to 6 attempts, 5 s apart — go2rtc/ONVIF may still be starting. Each
+	// DESCRIBE may itself wait up to 5 s, so this can take about 60 s in total.
 	let streamInfo: StreamInfo = { active: false, codec: null, audioCodec: null, producers: 0, resolution: null };
 	for (let attempt = 0; attempt < 6; attempt++) {
-		streamInfo = await checkStreamHealth(camera.containerIp, camera.streamName);
+		streamInfo = await checkStreamHealth(camera.containerIp, camera.streamName, rtspAuth);
 		if (streamInfo.active) break;
 		await new Promise(r => setTimeout(r, 5000));
 	}

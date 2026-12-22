@@ -2,16 +2,16 @@ import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { db } from '$lib/server/db/client';
 import { credentials } from '$lib/server/db/schema';
-import { decrypt } from '$lib/server/services/crypto';
 import { eq } from 'drizzle-orm';
+import { decrypt } from '$lib/server/services/crypto';
 
 /**
- * Return a single credential with its decrypted secret.
+ * Return a single saved login WITHOUT its secret.
  *
- * Mobotix rows expose `{ username, password }`; Bambu rows expose
- * `{ serialNumber, accessCode }`. Callers are session-authenticated
- * (hooks.server.ts enforces it) and use this only to pre-fill the
- * onboarding wizard when a user picks a saved login from a dropdown.
+ * Mobotix rows expose `{ username, hasSecret }`; Bambu rows expose
+ * `{ serialNumber, hasSecret }`. The onboarding wizard keeps only the id and
+ * sends `credentialId` to the routes that need the secret; they resolve it on
+ * the server (`$lib/server/services/credential-ref`).
  */
 export const GET: RequestHandler = async ({ params }) => {
 	const id = parseInt(params.id);
@@ -21,29 +21,26 @@ export const GET: RequestHandler = async ({ params }) => {
 	if (!row) return json({ error: 'Credential nicht gefunden' }, { status: 404 });
 
 	const type = (row.type || 'mobotix') as 'mobotix' | 'bambu';
-
-	try {
-		if (type === 'bambu') {
-			const accessCode = row.accessCode ? decrypt(row.accessCode) : '';
-			return json({
-				id: row.id,
-				name: row.name,
-				type: 'bambu',
-				serialNumber: row.serialNumber ?? '',
-				accessCode
-			});
-		}
+	// hasSecret = present AND decryptable (callers fall
+	// back to a manual prompt otherwise). The value itself is discarded.
+	const usable = (enc: string | null | undefined) => {
+		if (!enc) return false;
+		try { return decrypt(enc).length > 0; } catch { return false; }
+	};
+	if (type === 'bambu') {
 		return json({
 			id: row.id,
 			name: row.name,
-			type: 'mobotix',
-			username: row.username,
-			password: decrypt(row.password)
+			type: 'bambu',
+			serialNumber: row.serialNumber ?? '',
+			hasSecret: usable(row.accessCode)
 		});
-	} catch (err) {
-		return json(
-			{ error: `Entschlüsselung fehlgeschlagen: ${err instanceof Error ? err.message : String(err)}` },
-			{ status: 500 }
-		);
 	}
+	return json({
+		id: row.id,
+		name: row.name,
+		type: 'mobotix',
+		username: row.username,
+		hasSecret: usable(row.password)
+	});
 };

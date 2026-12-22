@@ -9,16 +9,11 @@ import { getStoredUpdateStatus } from '$lib/server/services/update-check';
 import { spawnUpdateRun, getDirtyFiles } from '$lib/server/services/update-runner';
 import { appendUpdateRun } from '$lib/server/services/update-history';
 import { getActiveFlowConflicts } from '$lib/server/services/update-checker';
+import { clientAddressOf, isLoopbackRequest } from '$lib/server/host-guard';
 
 const CANDIDATE_INSTALL_DIRS = ['/opt/ip-cam-master', process.cwd()];
 
-const LOCAL_HOSTS = new Set(['127.0.0.1', '::1', 'localhost']);
-
-function isLocalhostRequest(request: Request): boolean {
-	const host = request.headers.get('host') ?? '';
-	const hostname = host.split(':')[0]?.toLowerCase() ?? '';
-	return LOCAL_HOSTS.has(hostname);
-}
+// Host header AND socket address must be loopback.
 
 function findSchemaPath(): string | null {
 	for (const dir of CANDIDATE_INSTALL_DIRS) {
@@ -39,9 +34,10 @@ async function computePreSchemaHash(): Promise<string> {
 	}
 }
 
-export const POST: RequestHandler = async ({ request }) => {
+export const POST: RequestHandler = async (event) => {
+	const { request } = event;
 	// UPD-AUTO-12: trigger is privileged — only loopback requests allowed.
-	if (!isLocalhostRequest(request)) {
+	if (!isLoopbackRequest(request, clientAddressOf(event))) {
 		return json({ error: 'localhost_only' }, { status: 403 });
 	}
 

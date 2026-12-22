@@ -1,20 +1,26 @@
 <script lang="ts">
 	import InlineAlert from '$lib/components/ui/InlineAlert.svelte';
 	import type { UnifiSettings } from '$lib/types';
+	import ClearSecretButton from './ClearSecretButton.svelte';
 
+	// stored passwords never come to the browser; the fields stay
+	// empty with a "stored" hint, and an empty field on save keeps the secret.
 	let {
 		initialValues = {},
+		secretsSet = {},
 		udmSshKeyPath: initialKeyPath = '/opt/ip-cam-master/data/udm_key',
-		udmSshPassword: initialSshPassword = ''
+		udmSshPasswordSet = false
 	}: {
 		initialValues: Partial<UnifiSettings>;
+		secretsSet?: Record<string, boolean>;
 		udmSshKeyPath?: string;
-		udmSshPassword?: string;
+		udmSshPasswordSet?: boolean;
 	} = $props();
 
 	let unifi_host = $state(initialValues.unifi_host ?? '');
 	let unifi_username = $state(initialValues.unifi_username ?? '');
-	let unifi_password = $state(initialValues.unifi_password ?? '');
+	let unifi_password = $state('');
+	let unifiPasswordStored = $state(secretsSet.unifi_password === true);
 
 	let saving = $state(false);
 	let feedback: { type: 'success' | 'error'; message: string } | null = $state(null);
@@ -23,15 +29,17 @@
 	let protectTesting = $state(false);
 	let protectFeedback: { type: 'success' | 'error'; message: string } | null = $state(null);
 
-	// SSH state — prefilled from stored password so the input shows bullets
-	// when a password is already saved (same pattern as the UniFi password).
+	// SSH state — the stored root password is only shown as "stored".
 	let udm_ssh_key_path = $state(initialKeyPath);
-	let udm_ssh_password = $state(initialSshPassword);
+	let udm_ssh_password = $state('');
+	let sshPasswordStored = $state(udmSshPasswordSet);
 	let sshGenerating = $state(false);
 	let sshTesting = $state(false);
 	let sshPublicKey = $state('');
 	let sshFeedback: { type: 'success' | 'error'; message: string } | null = $state(null);
 	let savingKeyPath = $state(false);
+	// the UDM answered with another host key than the pinned one.
+	let hostKeyChanged = $state(false);
 
 	async function handleSave() {
 		saving = true;
@@ -50,10 +58,20 @@
 
 			const data = await res.json();
 
-			if (data.saved) {
-				feedback = { type: 'success', message: 'UniFi-Einstellungen gespeichert.' };
+			if (res.ok && data.saved) {
+				if (unifi_password) {
+					unifiPasswordStored = true;
+					unifi_password = '';
+				}
+				// A new host drops the passwords stored for the old one.
+				const cleared: string[] = Array.isArray(data.cleared) ? data.cleared : [];
+				if (cleared.includes('unifi_password')) unifiPasswordStored = false;
+				if (cleared.includes('udm_ssh_password')) sshPasswordStored = false;
+				feedback = cleared.length
+					? { type: 'error', message: 'Gespeichert. Neuer Host: das gespeicherte Kennwort des alten Hosts wurde entfernt, bitte neu eingeben.' }
+					: { type: 'success', message: 'UniFi-Einstellungen gespeichert.' };
 			} else {
-				feedback = { type: 'error', message: 'Fehler beim Speichern.' };
+				feedback = { type: 'error', message: data.error || 'Fehler beim Speichern.' };
 			}
 		} catch (err) {
 			feedback = { type: 'error', message: 'Fehler beim Speichern.' };
@@ -111,23 +129,28 @@
 		// Save key path and SSH password first
 		await saveKeyPath();
 		if (udm_ssh_password) {
-			await fetch('/api/settings', {
+			const saved = await fetch('/api/settings', {
 				method: 'PUT',
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({ udm_ssh_password })
-			});
+			}).then((r) => r.ok, () => false);
+			if (saved) {
+				sshPasswordStored = true;
+				udm_ssh_password = '';
+			}
 		}
 
 		try {
 			const res = await fetch('/api/settings/udm-ssh', { method: 'POST' });
 			const data = await res.json();
+			hostKeyChanged = data.hostKeyChanged === true;
 
 			if (data.success) {
 				sshPublicKey = data.deployed ? '' : data.publicKey; // Only show key if manual install needed
 				if (data.deployed) {
-					sshFeedback = { type: 'success', message: 'SSH-Key generiert und auf dem UDM installiert.' };
+					sshFeedback = { type: 'success', message: 'SSH-Key auf dem UDM installiert.' };
 				} else if (data.deployError) {
-					sshFeedback = { type: 'error', message: `SSH-Key generiert, aber Installation auf UDM fehlgeschlagen: ${data.deployError}. Key manuell in ~/.ssh/authorized_keys eintragen.` };
+					sshFeedback = { type: 'error', message: `SSH-Key vorhanden, aber Installation auf UDM fehlgeschlagen: ${data.deployError}. Key manuell in ~/.ssh/authorized_keys eintragen.` };
 				} else {
 					sshFeedback = { type: 'success', message: 'SSH-Key wurde generiert.' };
 				}
@@ -148,6 +171,7 @@
 		try {
 			const res = await fetch('/api/settings/udm-ssh', { method: 'PUT' });
 			const data = await res.json();
+			hostKeyChanged = data.hostKeyChanged === true;
 
 			if (data.success) {
 				sshFeedback = { type: 'success', message: 'SSH-Verbindung erfolgreich' };
@@ -201,9 +225,13 @@
 			id="unifi_password"
 			type="password"
 			bind:value={unifi_password}
-			placeholder="••••••••"
+			placeholder={unifiPasswordStored ? 'gespeichert – leer lassen = unverändert' : '••••••••'}
+			autocomplete="new-password"
 			class="w-full bg-bg-input border border-border text-text-primary rounded-md px-3 py-2 text-sm focus:outline-none focus:ring-1 focus:ring-accent"
 		/>
+		{#if unifiPasswordStored}
+			<ClearSecretButton settingKey="unifi_password" onCleared={() => (unifiPasswordStored = false)} />
+		{/if}
 	</div>
 
 	{#if feedback}
@@ -214,7 +242,7 @@
 		<button
 			type="submit"
 			disabled={saving}
-			class="bg-accent hover:bg-accent/90 text-white font-medium px-4 py-2 rounded-md text-sm disabled:opacity-50 transition-colors"
+			class="bg-accent hover:bg-accent/90 text-white font-medium min-h-11 px-4 py-2 rounded-md text-sm disabled:opacity-50 transition-colors"
 		>
 			{saving ? 'Speichern...' : 'Speichern'}
 		</button>
@@ -222,7 +250,7 @@
 			type="button"
 			onclick={testProtect}
 			disabled={protectTesting || !unifi_host}
-			class="border border-border text-text-secondary hover:text-text-primary hover:bg-bg-input font-medium px-4 py-2 rounded-md text-sm disabled:opacity-50 transition-colors cursor-pointer"
+			class="border border-border text-text-secondary hover:text-text-primary hover:bg-bg-input font-medium min-h-11 px-4 py-2 rounded-md text-sm disabled:opacity-50 transition-colors cursor-pointer"
 		>
 			{protectTesting ? 'Teste...' : 'Verbindung testen'}
 		</button>
@@ -250,9 +278,13 @@
 				id="udm_ssh_password"
 				type="password"
 				bind:value={udm_ssh_password}
-				placeholder="UDM Root-Passwort"
+				placeholder={sshPasswordStored ? 'gespeichert – leer lassen = unverändert' : 'UDM Root-Passwort'}
+				autocomplete="new-password"
 				class="w-full bg-bg-input border border-border text-text-primary rounded-md px-3 py-2 text-sm focus:outline-none focus:ring-1 focus:ring-accent"
 			/>
+			{#if sshPasswordStored}
+				<ClearSecretButton settingKey="udm_ssh_password" onCleared={() => (sshPasswordStored = false)} />
+			{/if}
 			<p class="text-xs text-text-secondary mt-1">Wird einmalig benötigt, um den SSH-Key auf dem UDM zu installieren.</p>
 		</div>
 
@@ -274,7 +306,7 @@
 				type="button"
 				onclick={generateKey}
 				disabled={sshGenerating}
-				class="bg-accent hover:bg-accent/90 text-white font-medium px-4 py-2 rounded-md text-sm disabled:opacity-50 transition-colors cursor-pointer"
+				class="bg-accent hover:bg-accent/90 text-white font-medium min-h-11 px-4 py-2 rounded-md text-sm disabled:opacity-50 transition-colors cursor-pointer"
 			>
 				{sshGenerating ? 'Generieren...' : 'Key generieren & installieren'}
 			</button>
@@ -283,7 +315,7 @@
 				type="button"
 				onclick={testConnection}
 				disabled={sshTesting}
-				class="border border-border text-text-secondary hover:text-text-primary hover:bg-bg-input font-medium px-4 py-2 rounded-md text-sm disabled:opacity-50 transition-colors cursor-pointer"
+				class="border border-border text-text-secondary hover:text-text-primary hover:bg-bg-input font-medium min-h-11 px-4 py-2 rounded-md text-sm disabled:opacity-50 transition-colors cursor-pointer"
 			>
 				{sshTesting ? 'Teste...' : 'Verbindung testen'}
 			</button>
@@ -291,6 +323,23 @@
 
 		{#if sshFeedback}
 			<InlineAlert type={sshFeedback.type} message={sshFeedback.message} />
+		{/if}
+
+		{#if hostKeyChanged}
+			<p class="text-xs text-text-secondary">
+				Normal nach Tausch oder Zurücksetzen des UDM. Sonst kann sich ein anderes Gerät als dein UDM ausgeben.
+				Beim Annehmen wird das gespeicherte Root-Passwort entfernt.
+			</p>
+			<ClearSecretButton
+				settingKey="udm_ssh_host_key"
+				label="Neuen Schlüssel annehmen"
+				confirmLabel="Wirklich annehmen?"
+				onCleared={() => {
+					hostKeyChanged = false;
+					sshPasswordStored = false;
+					sshFeedback = null;
+				}}
+			/>
 		{/if}
 
 		{#if sshPublicKey}

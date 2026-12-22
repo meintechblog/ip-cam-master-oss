@@ -1,6 +1,6 @@
 import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
-import { restartContainer } from '$lib/server/services/proxmox';
+import { restartContainer, proxmoxErrorText } from '$lib/server/services/proxmox';
 
 export const POST: RequestHandler = async ({ params }) => {
 	try {
@@ -11,7 +11,7 @@ export const POST: RequestHandler = async ({ params }) => {
 		await restartContainer(vmid);
 		return json({ success: true, vmid, action: 'restarted' });
 	} catch (err: unknown) {
-		const message = err instanceof Error ? err.message : String(err);
+		const message = await proxmoxErrorText(err);
 		return json({ error: message }, { status: 500 });
 	}
 };

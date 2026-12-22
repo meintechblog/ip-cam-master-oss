@@ -53,6 +53,18 @@ describe('yaml-builder — buildBridgeYaml', () => {
 		vi.clearAllMocks();
 	});
 
+	it.each([
+		['?enableSrtp', ''],
+		['?quality=high&enableSrtp&foo=a%20b', '?quality=high&foo=a%20b'],
+		['?enableSrtp=true&foo=1&enableSrtp=false', '?foo=1'],
+		['?foo=enableSrtp', '?foo=enableSrtp']
+	])('removes only enableSrtp when converting Protect RTSPS to RTSPX: %s', (query, expected) => {
+		const row = loxoneRow(CARPORT_MAC, CARPORT_TOKEN);
+		row.rtspUrl = `rtsps://192.0.2.1:7441/${CARPORT_TOKEN}${query}`;
+		const config = parse(buildBridgeYaml([row], TEST_RECONCILE_ID));
+		expect(config.streams[`${CARPORT_MAC}-low-source`]).toEqual([`rtspx://192.0.2.1:7441/${CARPORT_TOKEN}${expected}`]);
+	});
+
 	// Helper: parse YAML and pull the (sole) ffmpeg source string for a given
 	// slug. Asserts against the parsed string — go2rtc receives this value
 	// verbatim after its own yaml.parse, so it is the load-bearing wire form.
@@ -95,12 +107,14 @@ describe('yaml-builder — buildBridgeYaml', () => {
 		expect(src).toContain('-rtsp_transport tcp');
 		// D-PIPE-06: slug pattern <mac>-low for loxone-mjpeg
 		expect(yaml).toContain(`${CARPORT_MAC}-low:`);
-		// CR-2: rtsps:// URL passed through unchanged (no rewrite step).
-		expect(src).toContain(`rtsps://192.0.2.1:7441/${CARPORT_TOKEN}?enableSrtp`);
+		// The upstream token stays in the native source, outside FFmpeg argv.
+		expect(src).not.toContain(CARPORT_TOKEN);
+		expect(src).toContain(`rtsp://127.0.0.1:8554/${CARPORT_MAC}-low-source`);
+		expect(getSource(yaml, `${CARPORT_MAC}-low-source`)).toBe(`rtspx://192.0.2.1:7441/${CARPORT_TOKEN}`);
 	});
 
 	// HUB-OUT-03: Frigate-RTSP ffmpeg form per D-PIPE-04
-	it('frigate — emits #video=copy#raw=-an passthrough + reconnect flags (D-PIPE-04 + D-PIPE-05)', () => {
+	it('frigate — emits #video=copy#raw=-an passthrough over local TCP (D-PIPE-04 + D-PIPE-05)', () => {
 		const yaml = buildBridgeYaml([frigateRow(CARPORT_MAC, CARPORT_TOKEN)], TEST_RECONCILE_ID);
 		const src = getSource(yaml, `${CARPORT_MAC}-high`);
 
@@ -110,9 +124,8 @@ describe('yaml-builder — buildBridgeYaml', () => {
 		// MUST NOT contain VAAPI for Frigate (pure passthrough, zero VAAPI cost per L-26)
 		expect(src).not.toContain('#hardware=vaapi');
 		// D-PIPE-05 reconnect flags also apply to Frigate per "every output, regardless of type"
-		expect(src).toContain('#raw=-reconnect 1');
-		expect(src).toContain('#raw=-reconnect_streamed 1');
-		expect(src).toContain('#raw=-reconnect_delay_max 2');
+		expect(src).not.toContain('#raw=-reconnect');
+		expect(src).toContain('#raw=-rtsp_transport tcp');
 		// D-PIPE-06: slug pattern <mac>-high for frigate-rtsp
 		expect(yaml).toContain(`${CARPORT_MAC}-high:`);
 	});
@@ -325,4 +338,14 @@ describe('yaml-builder — SECURITY: token redaction in fixtures (T-21-01 mitiga
 			).toBeNull();
 		}
 	});
+});
+
+it('keeps credentials and tokens in native sources instead of exec and ffmpeg sources', () => {
+	const row = loxoneRow(CARPORT_MAC, CARPORT_TOKEN);
+	row.rtspUrl = `rtsps://${encodeURIComponent('`id`')}:${encodeURIComponent('a"$(touch /tmp/x)"')}@192.0.2.1/stream`;
+	const config = parse(buildBridgeYaml([row], TEST_RECONCILE_ID)) as { streams: Record<string, string[]> };
+	for (const source of Object.values(config.streams).flat().filter((source) => /^(exec|ffmpeg):/.test(source))) {
+		expect(source).not.toContain('touch');
+		expect(source).not.toContain('@192.0.2.1');
+	}
 });

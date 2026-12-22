@@ -1,6 +1,9 @@
 /**
  * stream-quality.ts — pure rate-math for the stream-health sampler.
  *
+ * NOTE: go2rtc's /api/streams is no longer registered, so the
+ * sampler currently has no counters and skips this math (rates stay null).
+ *
  * go2rtc's /api/streams exposes monotonically increasing byte/packet counters
  * per receiver, not a current bitrate. To get a live "is this stream actually
  * pushing bytes and at what rate" signal we derive the rate from the delta

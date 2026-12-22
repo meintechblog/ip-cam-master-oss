@@ -90,6 +90,8 @@ export interface Camera {
 	model: string | null;
 	printState: string | null;
 	streamMode: string | null;
+	// The container runs with the RTSP login (mandatory).
+	rtspAuthEnabled: boolean;
 	createdAt: string;
 	updatedAt: string;
 }
@@ -107,8 +109,9 @@ export interface StreamInfo {
 	audioCodec: string | null;
 	producers: number;
 	resolution: string | null;
-	unifiConnected?: boolean;
-	unifiStreams?: number;
+	/** null = unknown (go2rtc consumer list not readable). */
+	unifiConnected?: boolean | null;
+	unifiStreams?: number | null;
 }
 
 /**
@@ -147,9 +150,11 @@ export interface CameraCardData {
 	go2rtcRunning: boolean;
 	onvifRunning: boolean;
 	streamInfo: StreamInfo | null;
-	connectedClients: number;
+	/** null = unknown (go2rtc consumer list not readable). */
+	connectedClients: number | null;
 	snapshotUrl: string | null;
-	go2rtcWebUrl: string | null;
+	/** Container still runs a setup that leaves go2rtc open in the LAN. */
+	setupOutdated: boolean;
 	cameraWebUrl: string | null;
 	cameraModel: string | null;
 	firmwareVersion: string | null;
@@ -307,15 +312,16 @@ export interface DebugLayerDevice {
 export interface DebugLayerGo2rtc {
 	reachable: boolean;
 	streamFound: boolean;
-	producersConfigured?: number;
+	// null = unknown: go2rtc's /api/streams is not registered.
+	producersConfigured?: number | null;
 	producersStarted: number;
-	consumers: number;
-	bytesRecv: number;
+	consumers: number | null;
+	bytesRecv: number | null;
 	// Quick-task 260531-3gh — additive stream-quality fields (safe fields only,
 	// never producer.source/url). Static codec info from the first video receiver;
 	// summed packet counter. bitrate/packet-rate are delta-based and NOT surfaced
 	// here (the debug endpoint has no prev sample) — see camera-debug-health.ts.
-	packets?: number;
+	packets?: number | null;
 	codecName?: string | null;
 	codecProfile?: string | null;
 	codecLevel?: number | null;
@@ -343,7 +349,8 @@ export interface DebugLayerProtect {
 export interface DebugLayerSnapshot {
 	status: string;
 	producerAlive: boolean;
-	consumers: number;
+	/** null = not sampled. */
+	consumers: number | null;
 	recordingEndAgeSeconds: number;
 	phantomAdoption: boolean;
 	lastProbedAt: string;

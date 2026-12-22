@@ -8,7 +8,7 @@ import { getSetting } from '$lib/server/services/settings';
 
 export const POST: RequestHandler = async ({ request }) => {
 	try {
-		const { cameraId } = await request.json();
+		const { cameraId } = await request.json().catch(() => ({})); // invalid JSON → 400, not 500
 
 		if (!cameraId || typeof cameraId !== 'number') {
 			return json({ error: 'cameraId (number) ist erforderlich' }, { status: 400 });
@@ -74,7 +74,8 @@ export const POST: RequestHandler = async ({ request }) => {
 			protectUrl: unifiHost ? `https://${unifiHost}/protect/devices` : null
 		});
 	} catch (err) {
-		const message = err instanceof Error ? err.message : 'Unknown error';
-		return json({ error: message }, { status: 500 });
+		// fixed text to the browser, the detail only in the server log.
+		console.error(`[adopt] check failed: ${err instanceof Error ? err.name : 'error'}`);
+		return json({ error: 'Prüfung fehlgeschlagen' }, { status: 500 });
 	}
 };

@@ -3,6 +3,7 @@
 import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { provisionBridge } from '$lib/server/orchestration/protect-hub/bridge-provision';
+import { settingsErrorText } from '$lib/server/services/settings';
 
 export const POST: RequestHandler = async () => {
 	try {
@@ -12,7 +13,7 @@ export const POST: RequestHandler = async () => {
 		}
 		return json({ ok: true, bridge: result.bridge });
 	} catch (err) {
-		const message = err instanceof Error ? err.message : 'Unknown error';
+		const message = settingsErrorText(err, 'Bridge-Bereitstellung');
 		return json({ ok: false, error: message }, { status: 500 });
 	}
 };

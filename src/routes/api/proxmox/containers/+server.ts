@@ -1,13 +1,13 @@
 import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
-import { listContainers, createContainer } from '$lib/server/services/proxmox';
+import { listContainers, createContainer, proxmoxErrorText } from '$lib/server/services/proxmox';
 
 export const GET: RequestHandler = async () => {
 	try {
 		const containers = await listContainers();
 		return json(containers);
 	} catch (err: unknown) {
-		const message = err instanceof Error ? err.message : String(err);
+		const message = await proxmoxErrorText(err);
 		return json({ error: message }, { status: 500 });
 	}
 };
@@ -33,7 +33,7 @@ export const POST: RequestHandler = async ({ request }) => {
 		});
 		return json(result, { status: 201 });
 	} catch (err: unknown) {
-		const message = err instanceof Error ? err.message : String(err);
+		const message = await proxmoxErrorText(err);
 		return json({ error: message }, { status: 500 });
 	}
 };

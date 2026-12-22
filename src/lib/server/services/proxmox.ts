@@ -1,5 +1,10 @@
+import { settingsHost } from '$lib/server/camera-http';
+import { isIP } from 'node:net';
+import { setTimeout as delay } from 'node:timers/promises';
+import { remoteFile, containerId } from '$lib/server/remote-process';
 import proxmoxApi from 'proxmox-api';
 import { getSettings } from './settings';
+import { redactSecrets } from './credential-ref';
 import { db } from '$lib/server/db/client';
 import { containers } from '$lib/server/db/schema';
 import { eq } from 'drizzle-orm';
@@ -42,10 +47,10 @@ export async function getProxmoxClient() {
 	}
 
 	// Strip port from host — proxmox-api adds :8006 automatically
-	const host = settings.proxmox_host.replace(/:.*$/, '');
+	const host = settingsHost(settings.proxmox_host);
 
 	return proxmoxApi({
-		host,
+		host: isIP(host) === 6 ? `[${host}]` : host,
 		port: 8006,
 		tokenID: settings.proxmox_token_id,
 		tokenSecret: settings.proxmox_token_secret
@@ -187,24 +192,29 @@ export async function configureVaapi(node: string, vmid: number): Promise<void> 
 	const ssh = await connectSSH();
 
 	try {
-		const confPath = `/etc/pve/lxc/${vmid}.conf`;
+		const confPath = `/etc/pve/lxc/${containerId(vmid)}.conf`;
 		// Check if already configured
-		const { stdout } = await ssh.execCommand(`grep 'lxc.mount.entry.*dev/dri' ${confPath}`);
-		if (stdout && stdout.includes('dev/dri')) {
+		const found = await remoteFile(ssh, ['grep', 'lxc.mount.entry.*dev/dri', confPath]);
+		if (found.code === 0 && found.stdout.includes('dev/dri')) {
 			return; // Already configured
 		}
+		// grep: 1 = no such line, everything else (file missing, killed) is no answer
+		if (found.code !== 0 && found.code !== 1) throw new Error(`VAAPI: container config not readable: ${found.stderr}`);
+		// only an explicit 0 is success (remote-process.ts)
+		const step = async (argv: string[], stdin?: string) => {
+			const result = await remoteFile(ssh, argv, stdin);
+			if (result.code !== 0) throw new Error(`VAAPI: container config not changed (${argv[0]}): ${result.stderr}`);
+		};
 
 		// Remove old dev0 style passthrough if present
-		await ssh.execCommand(`sed -i '/^dev0:.*renderD128/d' ${confPath}`);
+		await step(['sed', '-i', '/^dev0:.*renderD128/d', confPath]);
 
 		// Container must be privileged for bind mounts to work
-		await ssh.execCommand(`sed -i '/^unprivileged:/d' ${confPath}`);
+		await step(['sed', '-i', '/^unprivileged:/d', confPath]);
 
 		// Add cgroup + bind mount (proven method for all Intel GPU generations)
-		await ssh.execCommand(
-			`echo 'lxc.cgroup2.devices.allow: c 226:* rwm' >> ${confPath} && ` +
-			`echo 'lxc.mount.entry: /dev/dri dev/dri none bind,optional,create=dir' >> ${confPath}`
-		);
+		await step(['tee', '-a', confPath],
+			'lxc.cgroup2.devices.allow: c 226:* rwm\nlxc.mount.entry: /dev/dri dev/dri none bind,optional,create=dir\n');
 	} finally {
 		ssh.dispose();
 	}
@@ -225,10 +235,9 @@ export async function getTemplateVmid(): Promise<number | null> {
 	const ssh = await connectSSH();
 	try {
 		const node = await getNodeName();
-		const result = await ssh.execCommand(
-			`pct list | grep "${TEMPLATE_TAG}" | awk '{print $1}' | head -1`
-		);
-		const vmid = parseInt(result.stdout.trim());
+		const result = await remoteFile(ssh, ['pct', 'list']);
+		const line = result.stdout.split('\n').find((line) => line.includes(TEMPLATE_TAG));
+		const vmid = parseInt(line?.trim() || '');
 		return vmid > 0 ? vmid : null;
 	} catch {
 		return null;
@@ -244,6 +253,10 @@ export async function getTemplateVmid(): Promise<number | null> {
 export async function createTemplateFromContainer(sourceVmid: number): Promise<number | null> {
 	const { connectToProxmox: connectSSH } = await import('./ssh');
 	const ssh = await connectSSH();
+	let cloneId: string | undefined;
+	let cloned = false;
+	let mounted = false;
+	let unmountAttempted = false;
 	try {
 		const node = await getNodeName();
 
@@ -251,34 +264,89 @@ export async function createTemplateFromContainer(sourceVmid: number): Promise<n
 		const proxmox = await getProxmoxClient();
 		const templateVmid = await proxmox.cluster.nextid.$get() as unknown as number;
 
-		// Stop source container
-		await ssh.execCommand(`pct stop ${sourceVmid} 2>/dev/null; sleep 2`);
-
-		// Clean camera-specific configs from the source before cloning
-		await ssh.execCommand(`pct exec ${sourceVmid} -- bash -c "rm -f /etc/go2rtc/go2rtc.yaml /root/onvif-server/config.yaml /etc/nginx/nginx.conf 2>/dev/null"`);
-
-		// Clone the container
-		const cloneResult = await ssh.execCommand(
-			`pct clone ${sourceVmid} ${templateVmid} --hostname ${TEMPLATE_TAG} --full`
-		);
-		if (cloneResult.code && cloneResult.code !== 0) {
-			console.error('[template] Clone failed:', cloneResult.stderr);
-			// Restart source
-			await ssh.execCommand(`pct start ${sourceVmid}`);
-			return null;
+		const configPaths = [
+			'/etc/go2rtc/go2rtc.yaml',
+			'/etc/go2rtc/a1.env',
+			'/root/onvif-server/config.yaml',
+			'/etc/nginx/nginx.conf'
+		];
+		const sourceId = containerId(sourceVmid);
+		cloneId = containerId(Number(templateVmid));
+		if (cloneId === sourceId) throw new Error('Template clone ID must differ from source ID');
+		// Keep the source configuration intact and its downtime limited to cloning.
+		try {
+			const stopped = await remoteFile(ssh, ['pct', 'stop', sourceId]);
+			if (stopped.code !== 0) throw new Error('Template source stop failed');
+			await delay(2000);
+			const cloneResult = await remoteFile(ssh, ['pct', 'clone', sourceId, cloneId, '--hostname', TEMPLATE_TAG, '--full']);
+			if (cloneResult.code !== 0) {
+				console.error('[template] Clone failed:', cloneResult.stderr);
+				return null;
+			}
+			cloned = true;
+		} finally {
+			const started = await remoteFile(ssh, ['pct', 'start', sourceId]);
+			if (started.code !== 0) throw new Error('Template source start failed');
 		}
 
-		// Convert clone to template
-		await ssh.execCommand(`pct template ${templateVmid}`);
+		const mountResult = await remoteFile(ssh, ['pct', 'mount', cloneId]);
+		if (mountResult.code !== 0) throw new Error('Template verification mount failed');
+		mounted = true;
+		const clonePaths = configPaths.map((path) => `/var/lib/lxc/${cloneId}/rootfs${path}`);
+		// Validate every parent before deleting anything. The stopped clone's
+		// directories must resolve exactly as supplied, without following links.
+		const cleanup = await remoteFile(ssh, [
+			'sh', '-c',
+			'for path do parent=${path%/*}; [ ! -L "$parent" ] && [ "$(realpath -- "$parent")" = "$parent" ] || exit 1; done; for path do rm -f -- "$path" || exit 1; done',
+			'template-cleanup',
+			...clonePaths
+		]);
+		if (cleanup.code !== 0) throw new Error('Template cleanup failed');
+		const verified = await remoteFile(ssh, [
+			'sh', '-c',
+			'for path do if [ -e "$path" ] || [ -L "$path" ]; then exit 1; fi; done',
+			'template-check',
+			...clonePaths
+		]);
+		if (verified.code !== 0) throw new Error('Template verification failed: camera configuration remains');
+		unmountAttempted = true;
+		const unmounted = await remoteFile(ssh, ['pct', 'unmount', cloneId]);
+		if (unmounted.code !== 0) throw new Error('Template verification unmount failed');
+		mounted = false;
 
-		// Restart the source container
-		await ssh.execCommand(`pct start ${sourceVmid}`);
-
+		// Only a cleaned, verified and unmounted clone may become a template.
+		const converted = await remoteFile(ssh, ['pct', 'template', cloneId]);
+		if (converted.code !== 0) throw new Error('Template conversion failed');
 		console.log(`[template] Created template VMID ${templateVmid} from ${sourceVmid}`);
 		return templateVmid;
 	} catch (err) {
+		if (cloned && cloneId) {
+			const originalError = err;
+			const message = err instanceof Error ? err.message : String(err);
+			// Finish the unmount attempt before destroying a failed clone. A failed
+			// unmount leaves it retained and identified for manual recovery.
+			if (mounted && !unmountAttempted) {
+				try {
+					const unmounted = await remoteFile(ssh, ['pct', 'unmount', cloneId]);
+					if (unmounted.code !== 0) throw new Error('Template verification unmount failed');
+					mounted = false;
+				} catch {
+					// Preserve the original cleanup/verification error as the cause.
+				}
+			}
+			if (mounted) {
+				err = new Error(`${message}; clone VMID ${cloneId} retained: unmount failed`, { cause: originalError });
+			} else {
+				try {
+					const destroyed = await remoteFile(ssh, ['pct', 'destroy', cloneId]);
+					if (destroyed.code !== 0) throw new Error('Template clone destroy failed');
+				} catch {
+					err = new Error(`${message}; clone VMID ${cloneId} retained: destroy failed`, { cause: originalError });
+				}
+			}
+		}
 		console.error('[template] Error:', err);
-		return null;
+		throw err;
 	} finally {
 		ssh.dispose();
 	}
@@ -322,29 +390,23 @@ export async function cloneFromTemplate(params: {
 	const storage = settings.proxmox_storage || 'local-lvm';
 
 	try {
-		const cloneResult = await ssh.execCommand(
-			`pct clone ${params.templateVmid} ${params.vmid} --hostname ${params.hostname} --storage ${storage} --full`
-		);
-		if (cloneResult.code && cloneResult.code !== 0) {
+		const cloneResult = await remoteFile(ssh, ['pct', 'clone', containerId(params.templateVmid), containerId(params.vmid), '--hostname', params.hostname, '--storage', storage, '--full']);
+		if (cloneResult.code !== 0) {
 			throw new Error(`Clone failed: ${cloneResult.stderr}`);
 		}
 
 		// Apply per-camera RAM override post-clone (template cannot be parameterized).
 		if (params.memory && Number.isInteger(params.memory) && params.memory >= 256) {
-			const memResult = await ssh.execCommand(
-				`pct set ${params.vmid} -memory ${params.memory}`
-			);
-			if (memResult.code && memResult.code !== 0) {
+			const memResult = await remoteFile(ssh, ['pct', 'set', containerId(params.vmid), '-memory', String(params.memory)]);
+			if (memResult.code !== 0) {
 				throw new Error(`Memory override failed: ${memResult.stderr}`);
 			}
 		}
 
 		// Apply CPU cores override post-clone.
 		if (params.cores && Number.isInteger(params.cores) && params.cores >= 1) {
-			const coresResult = await ssh.execCommand(
-				`pct set ${params.vmid} -cores ${params.cores}`
-			);
-			if (coresResult.code && coresResult.code !== 0) {
+			const coresResult = await remoteFile(ssh, ['pct', 'set', containerId(params.vmid), '-cores', String(params.cores)]);
+			if (coresResult.code !== 0) {
 				throw new Error(`Cores override failed: ${coresResult.stderr}`);
 			}
 		}
@@ -354,10 +416,8 @@ export async function cloneFromTemplate(params: {
 		// otherwise inherits the template's onboot=0 and would stay stopped on
 		// host boot. Pass `onboot: 0` to opt out (e.g. one-shot spike LXCs).
 		const onbootValue = params.onboot ?? 1;
-		const onbootResult = await ssh.execCommand(
-			`pct set ${params.vmid} -onboot ${onbootValue}`
-		);
-		if (onbootResult.code && onbootResult.code !== 0) {
+		const onbootResult = await remoteFile(ssh, ['pct', 'set', containerId(params.vmid), '-onboot', String(onbootValue)]);
+		if (onbootResult.code !== 0) {
 			throw new Error(`onboot override failed: ${onbootResult.stderr}`);
 		}
 
@@ -582,8 +642,10 @@ export async function validateProxmoxConnection(): Promise<{
 	error?: string;
 	nodeName?: string;
 }> {
+	let secret = '';
 	try {
 		const settings = await getSettings('proxmox_');
+		secret = settings.proxmox_token_secret || '';
 		if (
 			!settings.proxmox_host ||
 			!settings.proxmox_token_id ||
@@ -592,8 +654,9 @@ export async function validateProxmoxConnection(): Promise<{
 			return { valid: false, error: 'Proxmox not configured. Fill in all fields.' };
 		}
 
+		const host = settingsHost(settings.proxmox_host);
 		const proxmox = proxmoxApi({
-			host: settings.proxmox_host,
+			host: isIP(host) === 6 ? `[${host}]` : host,
 			tokenID: settings.proxmox_token_id,
 			tokenSecret: settings.proxmox_token_secret
 		});
@@ -619,6 +682,23 @@ export async function validateProxmoxConnection(): Promise<{
 		if (message.includes('ECONNREFUSED') || message.includes('ENOTFOUND')) {
 			return { valid: false, error: 'Cannot reach Proxmox host. Check IP/hostname.' };
 		}
-		return { valid: false, error: `Connection failed: ${message}` };
+		// this text goes to the browser (PUT /api/settings): never the token secret.
+		return { valid: false, error: `Connection failed: ${redactSecrets(message, [secret])}` };
+	}
+}
+
+/**
+ * error text of a Proxmox call for a browser answer,
+ * every spelling of the stored token secret removed (the library may quote
+ * the request with its Authorization header). If the settings cannot be read,
+ * only a fixed text goes out.
+ */
+export async function proxmoxErrorText(err: unknown): Promise<string> {
+	const message = err instanceof Error ? err.message : String(err);
+	try {
+		const settings = await getSettings('proxmox_');
+		return redactSecrets(message, [settings.proxmox_token_secret], [settings.proxmox_token_id ?? '']);
+	} catch {
+		return 'Proxmox-Fehler – Details im Server-Log';
 	}
 }

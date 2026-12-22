@@ -2,6 +2,7 @@
 import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { startBridge } from '$lib/server/orchestration/protect-hub/bridge-lifecycle';
+import { settingsErrorText } from '$lib/server/services/settings';
 
 export const POST: RequestHandler = async () => {
 	try {
@@ -11,7 +12,7 @@ export const POST: RequestHandler = async () => {
 		}
 		return json({ ok: true });
 	} catch (err) {
-		const message = err instanceof Error ? err.message : 'Unknown error';
+		const message = settingsErrorText(err, 'Bridge-Start');
 		return json({ ok: false, error: message }, { status: 500 });
 	}
 };

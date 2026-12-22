@@ -23,7 +23,7 @@ import { db } from '$lib/server/db/client';
 import { streamHealth, type cameras } from '$lib/server/db/schema';
 import { eq } from 'drizzle-orm';
 import { request as httpRequest } from 'node:http';
-import { probeGo2rtc } from './stream-health-sampler';
+import { probeGo2rtc, rtspAuthFor } from './stream-health-sampler';
 import { fetchBootstrap } from './protect-bridge';
 import { verifyOnvifServer } from './protect';
 import { getEvents } from './events';
@@ -122,8 +122,9 @@ async function probeOnvif(camera: CameraRow): Promise<DebugLayerOnvif> {
 	try {
 		const { reachable } = await verifyOnvifServer(camera.containerIp);
 		return { applicable: true, reachable };
-	} catch (err) {
-		return { applicable: true, reachable: false, error: (err as Error).message };
+	} catch {
+		// fixed text, never the thrown message.
+		return { applicable: true, reachable: false, error: 'onvif probe failed' };
 	}
 }
 
@@ -133,11 +134,11 @@ async function probeGo2rtcLayer(camera: CameraRow): Promise<DebugLayerGo2rtc> {
 		return {
 			reachable: false,
 			streamFound: false,
-			producersConfigured: 0,
+			producersConfigured: null,
 			producersStarted: 0,
-			consumers: 0,
-			bytesRecv: 0,
-			packets: 0,
+			consumers: null,
+			bytesRecv: null,
+			packets: null,
 			codecName: null,
 			codecProfile: null,
 			codecLevel: null,
@@ -145,7 +146,7 @@ async function probeGo2rtcLayer(camera: CameraRow): Promise<DebugLayerGo2rtc> {
 		};
 	}
 	try {
-		const p = await probeGo2rtc(camera.containerIp, camera.streamName);
+		const p = await probeGo2rtc(camera.containerIp, camera.streamName, rtspAuthFor(camera));
 		// Quick-task 260531-3gh — surface STATIC codec info (name/profile/level) +
 		// summed packet counter. Bitrate is delta-based and NOT shown here: this
 		// endpoint has no prev sample, so a derived bitrate would need state the
@@ -163,19 +164,19 @@ async function probeGo2rtcLayer(camera: CameraRow): Promise<DebugLayerGo2rtc> {
 			codecLevel: p.codecLevel,
 			error: p.error
 		};
-	} catch (err) {
+	} catch {
 		return {
 			reachable: false,
 			streamFound: false,
-			producersConfigured: 0,
+			producersConfigured: null,
 			producersStarted: 0,
-			consumers: 0,
-			bytesRecv: 0,
-			packets: 0,
+			consumers: null,
+			bytesRecv: null,
+			packets: null,
 			codecName: null,
 			codecProfile: null,
 			codecLevel: null,
-			error: (err as Error).message
+			error: 'go2rtc probe failed' // fixed text, never the thrown message
 		};
 	}
 }
@@ -237,7 +238,8 @@ function readSnapshotLayer(streamName: string): DebugLayerSnapshot | null {
 		return {
 			status: row.status,
 			producerAlive: row.producerAlive,
-			consumers: row.consumers,
+			// Not sampled (go2rtc consumer list unreadable).
+			consumers: null,
 			recordingEndAgeSeconds: row.recordingEndAgeSeconds,
 			phantomAdoption: row.phantomAdoption,
 			lastProbedAt: row.lastProbedAt

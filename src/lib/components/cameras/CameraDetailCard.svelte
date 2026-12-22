@@ -1,6 +1,6 @@
 <script lang="ts">
 	import type { CameraCardData } from '$lib/types';
-	import { ExternalLink, Copy, Check, Play, Square, RotateCw, Trash2, Pencil, KeyRound, Loader2, Power, Lock, LockOpen, Eye, EyeOff, Activity } from 'lucide-svelte';
+	import { ExternalLink, Copy, Check, Play, Square, RotateCw, Trash2, Pencil, KeyRound, Loader2, Power, Lock, Eye, EyeOff, Activity } from 'lucide-svelte';
 	import AdoptionGuide from './AdoptionGuide.svelte';
 	import { copyToClipboard } from '$lib/utils/clipboard';
 	import { deriveSlug } from '$lib/protect-hub/slug';
@@ -82,8 +82,8 @@
 	// MJPEG aus — nur den link". Three sources:
 	//   1. Hub bridge MJPEG (when augmented)            → known-working
 	//   2. Mobotix native cam MJPEG (cam-direct)         → works in VLC/ffmpeg;
-	//      embedded creds work in <img> only on older browsers, but the link
-	//      is still copyable for any consumer.
+	//      since the link carries no credentials (cameraWebUrl is the bare
+	//      address), the consumer logs in itself.
 	//   3. otherwise null (don't render a misleading bar)
 	const cameraMjpegUrl = $derived.by(() => {
 		if (hubAugment && hubAugment.mac && bridgeIp) {
@@ -141,7 +141,7 @@
 		codec: string | null;
 	} | null>(null);
 
-	// When RTSP-Auth is active, the raw rtspUrl stored in the DB is not
+	// Once the container has its login, the raw rtspUrl stored in the DB is not
 	// directly usable (it lacks credentials) — users need the URL with
 	// user:password embedded for manual tooling. Derive the authoritative
 	// "use this" URL once so the UI has a single source of truth.
@@ -151,7 +151,7 @@
 	let rtspDisplayUrl = $derived.by(() => {
 		if (!camera.rtspUrl) return '';
 		if (!camera.rtspAuthEnabled) return camera.rtspUrl;
-		if (!authCreds) return camera.rtspUrl; // still loading — fall back to plain
+		if (!authCreds || authCreds.password === null) return camera.rtspUrl; // not revealed — plain
 		return buildRtspUrlWithCreds(camera.rtspUrl, authCreds.username, authCreds.password);
 	});
 	let rtspMaskedUrl = $derived.by(() => {
@@ -168,7 +168,13 @@
 	});
 
 	async function copyRtsp() {
-		if (!rtspDisplayUrl) return;
+		if (!camera.rtspUrl) return;
+		if (camera.rtspAuthEnabled) {
+			// Full URL with login: the password is fetched on this click only.
+			await copyAuthRtspUrl();
+			if (authUrlCopied) { copied = true; setTimeout(() => { copied = false; }, 2000); }
+			return;
+		}
 		if (await copyToClipboard(rtspDisplayUrl)) {
 			copied = true;
 			setTimeout(() => { copied = false; }, 2000);
@@ -184,18 +190,19 @@
 		}
 	}
 
-	// RTSP-Auth state — username loads on mount (visible by default),
-	// password stays in memory but is only rendered behind the eye-toggle.
-	let authCreds = $state<{ username: string; password: string } | null>(null);
+	// RTSP login — username loads on mount (visible by default). The
+	// password is NOT part of that load: it comes from
+	// POST /credentials/reveal on an explicit click (eye or copy) and is
+	// dropped again when hidden.
+	let authCreds = $state<{ username: string; password: string | null } | null>(null);
 	let authLoading = $state(false);
 	let authError = $state<string | null>(null);
 	let authPwVisible = $state(false);
 	let authUserCopied = $state(false);
 	let authPwCopied = $state(false);
 	let authUrlCopied = $state(false);
-	let authToggleHint = $state<string | null>(null);
 
-	// Auto-fetch once when the card shows an auth-enabled camera — so the
+	// Auto-fetch once when the card shows a camera with a login — so the
 	// username is visible immediately instead of being gated behind a click.
 	$effect(() => {
 		if (camera.rtspAuthEnabled && !authCreds && !authLoading) {
@@ -211,7 +218,7 @@
 			const res = await fetch(`/api/cameras/${camera.id}/credentials`);
 			if (!res.ok) { authError = 'Konnte Zugangsdaten nicht laden'; return; }
 			const data = await res.json();
-			authCreds = { username: data.username, password: data.password };
+			authCreds = { username: data.username, password: null };
 		} catch {
 			authError = 'Netzwerkfehler';
 		} finally {
@@ -219,9 +226,38 @@
 		}
 	}
 
+	/** Explicit click only: fetch the secret for the Protect adoption dialog. */
+	async function revealPassword(): Promise<string | null> {
+		await ensureAuthCreds();
+		if (!authCreds) return null;
+		if (authCreds.password !== null) return authCreds.password;
+		try {
+			const res = await fetch(`/api/cameras/${camera.id}/credentials/reveal`, {
+				method: 'POST',
+				cache: 'no-store'
+			});
+			if (!res.ok) {
+				// Fixed server texts only (e.g. refused without login).
+				const msg = await res.json().then((d) => d?.error, () => null);
+				authError = typeof msg === 'string' && msg ? msg : 'Passwort konnte nicht geladen werden';
+				return null;
+			}
+			const data = await res.json();
+			authCreds = { username: data.username, password: data.password ?? '' };
+			return authCreds.password;
+		} catch {
+			authError = 'Netzwerkfehler';
+			return null;
+		}
+	}
+
 	async function toggleAuthReveal() {
-		if (!authCreds) await ensureAuthCreds();
-		authPwVisible = !authPwVisible;
+		if (authPwVisible) {
+			authPwVisible = false;
+			if (authCreds) authCreds = { ...authCreds, password: null };
+			return;
+		}
+		if ((await revealPassword()) !== null) authPwVisible = true;
 	}
 
 	async function copyAuthUser() {
@@ -233,18 +269,20 @@
 		}
 	}
 	async function copyAuthPw() {
-		await ensureAuthCreds();
-		if (!authCreds) return;
-		if (await copyToClipboard(authCreds.password)) {
+		const pw = await revealPassword();
+		if (pw === null) return;
+		if (await copyToClipboard(pw)) {
 			authPwCopied = true;
 			setTimeout(() => { authPwCopied = false; }, 2000);
 		}
+		if (!authPwVisible && authCreds) authCreds = { ...authCreds, password: null };
 	}
 	async function copyAuthRtspUrl() {
-		await ensureAuthCreds();
-		if (!authCreds || !camera.rtspUrl) return;
+		const pw = await revealPassword();
+		if (pw === null || !authCreds || !camera.rtspUrl) return;
 		const u = encodeURIComponent(authCreds.username);
-		const p = encodeURIComponent(authCreds.password);
+		const p = encodeURIComponent(pw);
+		if (!authPwVisible) authCreds = { ...authCreds, password: null };
 		const withCreds = camera.rtspUrl.replace(/^rtsp:\/\//, `rtsp://${u}:${p}@`);
 		if (await copyToClipboard(withCreds)) {
 			authUrlCopied = true;
@@ -252,28 +290,26 @@
 		}
 	}
 
-	async function setRtspAuth(enabled: boolean) {
-		authLoading = true;
-		authError = null;
-		authToggleHint = null;
+	let refreshLoading = $state(false);
+	let refreshError = $state<string | null>(null);
+	// The refresh gave the container its first login: Protect has to learn it.
+	let readoptNeeded = $state(false);
+
+	async function refreshSetup() {
+		refreshLoading = true;
+		refreshError = null;
 		try {
-			const res = await fetch(`/api/cameras/${camera.id}/rtsp-auth`, {
-				method: 'PUT',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ enabled })
-			});
+			const res = await fetch(`/api/cameras/${camera.id}/refresh-setup`, { method: 'POST' });
 			const data = await res.json();
 			if (data.success) {
-				camera.rtspAuthEnabled = enabled;
-				authToggleHint = data.message ?? null;
-				if (enabled) await ensureAuthCreds();
-			} else {
-				authError = data.error || 'Umschalten fehlgeschlagen';
-			}
+				camera.setupOutdated = false;
+				readoptNeeded = !camera.rtspAuthEnabled;
+				camera.rtspAuthEnabled = true;
+			} else refreshError = data.error || 'Neu einrichten fehlgeschlagen';
 		} catch {
-			authError = 'Netzwerkfehler';
+			refreshError = 'Netzwerkfehler';
 		} finally {
-			authLoading = false;
+			refreshLoading = false;
 		}
 	}
 
@@ -284,16 +320,23 @@
 	let showCredentials = $state(false);
 	let credUsername = $state('');
 	let credPassword = $state('');
+	let credClearPassword = $state(false);
 	let credLoading = $state(false);
 	let credError = $state('');
 	let credSuccess = $state(false);
 
-	function openCredentials() {
+	async function openCredentials() {
 		credUsername = '';
 		credPassword = '';
+		credClearPassword = false;
 		credError = '';
 		credSuccess = false;
 		showCredentials = true;
+		// Username only; the stored password stays on the server.
+		try {
+			const res = await fetch(`/api/cameras/${camera.id}/credentials`);
+			if (res.ok && !credUsername) credUsername = (await res.json()).username ?? '';
+		} catch { /* field stays empty */ }
 	}
 
 	async function saveCredentials() {
@@ -304,7 +347,12 @@
 			const res = await fetch(`/api/cameras/${camera.id}/credentials`, {
 				method: 'PUT',
 				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ username: credUsername, password: credPassword, test: true })
+				// Empty password = keep the stored one; removing it only via the explicit box.
+				body: JSON.stringify(
+					credClearPassword
+						? { username: credUsername, clearPassword: true }
+						: { username: credUsername, password: credPassword, test: true }
+				)
 			});
 			const data = await res.json();
 			if (data.success) {
@@ -478,7 +526,7 @@
 					{/if}
 				</div>
 			{/if}
-			<div class="absolute top-3 left-3 flex items-center gap-2">
+			<div class="absolute top-3 left-3 right-3 flex flex-wrap items-center gap-2">
 				{#if editing}
 					<div class="flex items-center gap-1 bg-black/70 backdrop-blur-sm rounded-md px-2 py-1">
 						<input
@@ -789,6 +837,26 @@
 		{/if}
 	</div>
 
+	{#if camera.setupOutdated}
+		<div class="p-4 border-t border-border bg-warning/10 flex flex-col sm:flex-row sm:items-center gap-3">
+			<div class="text-sm text-text-primary flex-1">
+				<p>Der Container läuft mit einer alten Einrichtung: Geräte im Netz erreichen go2rtc ohne Login.</p>
+				<p class="text-xs text-text-secondary mt-1">
+					Beim Neueinrichten fehlt das Bild kurz. Ist in Protect ein anderer Login hinterlegt, bleibt das Bild dort
+					danach stehen, obwohl die Kamera als verbunden gilt.
+				</p>
+				{#if refreshError}<p class="text-xs text-danger mt-1">{refreshError}</p>{/if}
+			</div>
+			<button
+				onclick={refreshSetup}
+				disabled={refreshLoading || !isRunning}
+				class="min-h-11 px-4 rounded-lg bg-accent text-white text-sm font-medium shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+			>
+				{refreshLoading ? 'Wird eingerichtet…' : 'Neu einrichten'}
+			</button>
+		</div>
+	{/if}
+
 	{#if !isNativeOnvif}
 	<!-- Pipeline: horizontal flow with arrows -->
 	<div class="p-4 border-t border-border {!isRunning ? 'opacity-40 pointer-events-none' : ''}">
@@ -820,11 +888,6 @@
 				<div class="flex items-center gap-2 mb-1.5">
 					<span class="w-2 h-2 rounded-full shrink-0 {camera.go2rtcRunning ? 'bg-green-400' : 'bg-red-400'}"></span>
 					<span class="text-sm font-medium text-text-primary">go2rtc</span>
-					{#if camera.go2rtcRunning && camera.go2rtcWebUrl}
-						<a href={camera.go2rtcWebUrl} target="_blank" class="text-accent hover:text-accent/80 ml-auto">
-							<ExternalLink class="w-3.5 h-3.5" />
-						</a>
-					{/if}
 				</div>
 				<div class="space-y-0.5 text-xs text-text-secondary">
 					<div class="flex justify-between"><span>Video</span><span class="text-text-primary">MJPEG → H.264 (VAAPI)</span></div>
@@ -849,7 +912,9 @@
 						</span>
 					</div>
 					<div class="flex justify-between"><span>Bitrate</span><span class="text-text-primary">{camera.bitrate} kbit/s</span></div>
-					<div class="flex justify-between"><span>Clients</span><span class="text-text-primary">{camera.connectedClients}</span></div>
+					{#if camera.connectedClients != null}
+						<div class="flex justify-between"><span>Clients</span><span class="text-text-primary">{camera.connectedClients}</span></div>
+					{/if}
 				</div>
 			</div>
 
@@ -953,8 +1018,7 @@
 		{/if}
 
 		<!-- RTSP URL bar — always the actually-usable URL.
-		     When RTSP-Auth is off: plain rtsp://host:port/stream.
-		     When RTSP-Auth is on:  rtsp://user:pw@host:port/stream (password masked on screen,
+		     rtsp://user:pw@host:port/stream (password masked on screen,
 		     full URL copied to clipboard). The separate "RTSP+Auth" field was redundant. -->
 		{#if camera.rtspUrl}
 			<div class="flex items-center gap-2 bg-bg-primary rounded-lg px-3 py-2 mt-3">
@@ -982,7 +1046,7 @@
 					<span class="text-xs text-text-secondary shrink-0">ONVIF</span>
 					<code class="text-xs text-text-primary font-mono flex-1 truncate">{camera.containerIp}:8899</code>
 					<span class="text-[10px] text-text-secondary/70 shrink-0 hidden sm:inline" title="In UniFi Protect: Third-Party Cameras → ONVIF">
-						{camera.rtspAuthEnabled ? 'für manuelle Adoption (Login unten)' : 'für manuelle Adoption (ohne Login)'}
+						{camera.rtspAuthEnabled ? 'für manuelle Adoption (Login unten)' : 'für manuelle Adoption'}
 					</span>
 					<button onclick={copyOnvif} class="text-text-secondary hover:text-text-primary shrink-0 cursor-pointer" title="Kopieren">
 						{#if onvifCopied}
@@ -993,44 +1057,24 @@
 					</button>
 				</div>
 
-				<!-- RTSP-Auth: status + toggle + adoption credentials -->
-				<div class="bg-bg-primary rounded-lg px-3 py-2.5 mt-2 space-y-2">
-					<div class="flex items-center gap-2">
-						{#if camera.rtspAuthEnabled}
-							<Lock class="w-3.5 h-3.5 text-green-400 shrink-0" />
-							<span class="text-xs text-text-primary font-medium">RTSP-Auth aktiv</span>
-							<span class="text-[10px] text-text-secondary/70 hidden sm:inline">go2rtc prüft Creds beim Stream-Pull</span>
-							<button
-								onclick={() => setRtspAuth(false)}
-								disabled={authLoading}
-								class="ml-auto text-[10px] text-text-secondary hover:text-text-primary shrink-0 cursor-pointer disabled:opacity-50"
-								title="RTSP-Auth deaktivieren"
-							>
-								deaktivieren
-							</button>
-						{:else}
-							<LockOpen class="w-3.5 h-3.5 text-text-secondary/60 shrink-0" />
-							<span class="text-xs text-text-secondary">RTSP-Auth aus</span>
-							<span class="text-[10px] text-text-secondary/60 hidden sm:inline">Stream offen im LAN</span>
-							<button
-								onclick={() => setRtspAuth(true)}
-								disabled={authLoading}
-								class="ml-auto text-xs px-2 py-0.5 rounded bg-accent/15 text-accent hover:bg-accent/25 shrink-0 cursor-pointer disabled:opacity-50 font-medium"
-								title="Aktiviert go2rtc-Login mit den Kamera-Credentials. Protect muss danach neu adoptiert werden."
-							>
-								{authLoading ? '…' : 'aktivieren'}
-							</button>
+				<!-- Login for Protect adoption and RTSP; a container from before the mandatory
+				     login shows the "Neu einrichten" notice above instead. -->
+				{#if camera.rtspAuthEnabled}
+					<div class="bg-bg-primary rounded-lg px-3 py-2.5 mt-2 space-y-2">
+						<div class="flex items-center gap-2">
+							<Lock class="w-3.5 h-3.5 text-text-secondary shrink-0" />
+							<span class="text-xs text-text-primary font-medium">Login für Protect und RTSP</span>
+						</div>
+
+						{#if readoptNeeded}
+							<p class="text-xs text-warning">
+								Bleibt das Bild in UniFi Protect stehen, die Kamera dort mit diesem Login neu verbinden.
+							</p>
 						{/if}
-					</div>
+						{#if authError}
+							<div class="text-[11px] text-red-400">{authError}</div>
+						{/if}
 
-					{#if authError}
-						<div class="text-[11px] text-red-400">{authError}</div>
-					{/if}
-					{#if authToggleHint}
-						<div class="text-[11px] text-yellow-400/90">{authToggleHint}</div>
-					{/if}
-
-					{#if camera.rtspAuthEnabled}
 						{#if camera.cameraType === 'bambu'}
 							<p class="text-[10px] text-text-secondary/80 pt-1 border-t border-white/5">
 								In UniFi Protect: Third-Party → ONVIF → User <span class="font-mono text-text-primary">bambu</span>, Passwort = Access Code des Druckers.
@@ -1064,8 +1108,8 @@
 						<!-- RTSP+Auth URL field removed — the top "RTSP" bar now shows the
 						     full URL with credentials embedded (masked on screen, full
 						     on copy) so there's a single source of truth per camera. -->
-					{/if}
-				</div>
+					</div>
+				{/if}
 			{/if}
 		{/if}
 	</div>
@@ -1145,22 +1189,27 @@
 					</div>
 					<div>
 						<label for="cred-pass" class="block text-xs text-text-secondary mb-1">Passwort</label>
-						<input id="cred-pass" type="password" bind:value={credPassword}
-							onkeydown={(e) => { if (e.key === 'Enter' && credUsername && credPassword) saveCredentials(); }}
-							class="w-full bg-bg-input border border-border rounded-lg px-3 py-2 text-sm text-text-primary outline-none focus:border-accent" />
+						<input id="cred-pass" type="password" bind:value={credPassword} disabled={credClearPassword}
+							placeholder="leer = unverändert"
+							onkeydown={(e) => { if (e.key === 'Enter' && credUsername) saveCredentials(); }}
+							class="w-full bg-bg-input border border-border rounded-lg px-3 py-2 text-sm text-text-primary placeholder:text-text-secondary/50 outline-none focus:border-accent disabled:opacity-50" />
 					</div>
+					<label class="flex items-center gap-2 text-xs text-text-secondary min-h-11 cursor-pointer">
+						<input type="checkbox" bind:checked={credClearPassword} onchange={() => { if (credClearPassword) credPassword = ''; }} />
+						Passwort entfernen
+					</label>
 
 					{#if credError}
 						<div class="bg-danger/10 border border-danger/30 rounded-lg px-3 py-2 text-xs text-danger">{credError}</div>
 					{/if}
 
 					<div class="flex gap-2 pt-1">
-						<button onclick={saveCredentials} disabled={credLoading || !credUsername || !credPassword}
+						<button onclick={saveCredentials} disabled={credLoading || !credUsername}
 							class="flex-1 flex items-center justify-center gap-2 px-3 py-2 text-sm bg-accent text-white rounded-lg hover:bg-accent/90 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer">
 							{#if credLoading}
 								<Loader2 class="w-4 h-4 animate-spin" /> Teste...
 							{:else}
-								Testen & Speichern
+								{credClearPassword ? 'Speichern' : 'Testen & Speichern'}
 							{/if}
 						</button>
 						<button onclick={() => showCredentials = false}
@@ -1173,3 +1222,23 @@
 		</div>
 	</div>
 {/if}
+
+<style>
+	/* Fields and selects are at least 44 px high for every pointer type (checkboxes sit in a min-h-11 label row). */
+	input:not([type='checkbox']),
+	select {
+		min-height: 44px;
+	}
+
+	/* Touch devices: every control of the card is at least 44 px in both directions. */
+	@media (pointer: coarse) {
+		button,
+		a {
+			display: inline-flex;
+			align-items: center;
+			justify-content: center;
+			min-width: 44px;
+			min-height: 44px;
+		}
+	}
+</style>

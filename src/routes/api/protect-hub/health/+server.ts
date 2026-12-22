@@ -2,7 +2,9 @@
 //
 // Composes three signals into one response:
 //   - bridge row (status, containerIp, lastReconciledAt, lastDeployedYamlHash)
-//   - go2rtc reachability (HTTP probe to :1984/api/streams; 2000 ms timeout)
+//   - go2rtc reachability (HTTP probe to :1984/api; 2000 ms timeout)
+//   - streamCount: streams in the bridge YAML built from the DB
+//     (/api/streams, which listed the configured streams, is not registered)
 //   - reconciler-busy flag (synchronous — single-flight gate)
 //
 // Cadence: Plan 04 Step 5 polls this at 1500 ms (UI-SPEC §step-5-health-poll);
@@ -15,7 +17,10 @@
 import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { getBridgeStatus } from '$lib/server/orchestration/protect-hub/bridge-lifecycle';
-import { isReconcilerBusy } from '$lib/server/orchestration/protect-hub/reconcile';
+import {
+	configuredBridgeStreamCount,
+	isReconcilerBusy
+} from '$lib/server/orchestration/protect-hub/reconcile';
 
 export const GET: RequestHandler = async () => {
 	const bridge = getBridgeStatus();
@@ -23,15 +28,15 @@ export const GET: RequestHandler = async () => {
 		return json({ ok: false, stage: 'no_bridge', reconcilerBusy: false });
 	}
 	let go2rtcReady = false;
-	let streamCount = 0;
+	// null = bridge YAML not buildable from the DB (a configuration error, not "no streams").
+	let streamCount: number | null = 0;
 	try {
-		const res = await fetch(`http://${bridge.containerIp}:1984/api/streams`, {
+		const res = await fetch(`http://${bridge.containerIp}:1984/api`, {
 			signal: AbortSignal.timeout(2000)
 		});
 		if (res.ok) {
 			go2rtcReady = true;
-			const streams = (await res.json()) as Record<string, unknown>;
-			streamCount = Object.keys(streams).length;
+			streamCount = configuredBridgeStreamCount();
 		}
 	} catch {
 		// not ready — keep go2rtcReady=false, streamCount=0

@@ -3,10 +3,11 @@
  * to Influx so phantom adoptions are visible within one tick.
  *
  * Two layers per tick:
- *   1. go2rtc probe per managed cam (containerIp:1984/api/streams) — counts
- *      configured-vs-started producers, active consumers, accumulated
- *      bytes_recv. A camera with started=0 and bytes=0 over multiple ticks
- *      is exactly the Balkon failure mode (Protect not pulling).
+ *   1. go2rtc probe per managed cam: RTSP OPTIONS (liveness) and
+ *      RTSP DESCRIBE containerIp:8554/<stream> (live video?).
+ *      /api/streams is not registered, so consumer counts and byte/packet
+ *      counters (and the bitrate derived from them) are unknown (null);
+ *      "Protect not pulling" shows in layer 2 (recording_end_age).
  *   2. Protect bootstrap fetch (once per tick) — exposes the controller's
  *      view: state, lastSeen, recordingEnd. We compute
  *      `recording_end_age_seconds` so dashboards/alerts trip on stuck
@@ -30,6 +31,8 @@ import { cameras, streamHealth } from '$lib/server/db/schema';
 import { eq } from 'drizzle-orm';
 import { recordMetric } from './metrics';
 import { computeStreamRates, type StreamRateSample } from './stream-quality';
+import { isGo2rtcUp, probeStreamRtsp, type RtspAuth } from './go2rtc';
+import { buildRtspAuth } from './onboarding';
 import { fetchBootstrap } from './protect-bridge';
 import { storeEvent } from './events';
 import type { EventType, EventSeverity } from '$lib/types';
@@ -108,114 +111,61 @@ export function detectTransitions(
 export interface Go2rtcProbe {
 	reachable: boolean;
 	streamFound: boolean;
-	producersConfigured: number;
+	// go2rtc no longer registers /api/streams, so producer/consumer
+	// lists and byte/packet counters are not readable any more -> null
+	// ("unknown", never a fake 0). What remains: liveness (RTSP OPTIONS) and an
+	// RTSP DESCRIBE against :8554 (stream live? video codec from the SDP).
+	producersConfigured: number | null;
 	producersStarted: number;
-	consumers: number;
-	bytesRecv: number;
-	// Quick-task 260531-3gh — additive safe stream-quality fields.
-	// packets: Σ receivers[].packets across all producers (0 when none).
-	// codec*: from the FIRST receiver whose codec.codec_type === 'video' (null when absent).
-	// 🔴 Derived ONLY from receivers[].{bytes,packets,codec} + producer.bytes_recv —
-	// producer.source / producer.url (clear-text camera credentials) are NEVER read.
-	packets: number;
+	consumers: number | null;
+	bytesRecv: number | null;
+	packets: number | null;
 	codecName: string | null;
 	codecProfile: string | null;
 	codecLevel: number | null;
 	error?: string;
 }
 
-export async function probeGo2rtc(containerIp: string, streamName: string): Promise<Go2rtcProbe> {
+/** DESCRIBE may have to wait for go2rtc to start an idle producer (ffmpeg). */
+const DESCRIBE_TIMEOUT_MS = 8_000;
+
+function emptyProbe(reachable: boolean, error?: string): Go2rtcProbe {
+	return {
+		reachable,
+		streamFound: false,
+		producersConfigured: null,
+		producersStarted: 0,
+		consumers: null,
+		bytesRecv: null,
+		packets: null,
+		codecName: null,
+		codecProfile: null,
+		codecLevel: null,
+		...(error ? { error } : {})
+	};
+}
+
+/**
+ * Probes one camera stream: RTSP OPTIONS for liveness, then RTSP DESCRIBE
+ * rtsp://<container>:8554/<stream> with the container's RTSP credentials
+ * (`auth`, from buildRtspAuth). Never throws; never returns credentials
+ * (error texts are fixed strings).
+ */
+export async function probeGo2rtc(containerIp: string, streamName: string, auth?: RtspAuth): Promise<Go2rtcProbe> {
 	try {
-		const r = await fetch(`http://${containerIp}:1984/api/streams`, {
-			signal: AbortSignal.timeout(PROBE_TIMEOUT_MS)
-		});
-		if (!r.ok) {
-			return {
-				reachable: false,
-				streamFound: false,
-				producersConfigured: 0,
-				producersStarted: 0,
-				consumers: 0,
-				bytesRecv: 0,
-				packets: 0,
-				codecName: null,
-				codecProfile: null,
-				codecLevel: null,
-				error: `HTTP ${r.status}`
-			};
+		if (!(await isGo2rtcUp(containerIp, PROBE_TIMEOUT_MS))) {
+			return emptyProbe(false, 'go2rtc unreachable');
 		}
-		const data = (await r.json()) as Record<string, { producers?: unknown[]; consumers?: unknown[] | null }>;
-		const stream = data[streamName];
-		if (!stream) {
-			return {
-				reachable: true,
-				streamFound: false,
-				producersConfigured: 0,
-				producersStarted: 0,
-				consumers: 0,
-				bytesRecv: 0,
-				packets: 0,
-				codecName: null,
-				codecProfile: null,
-				codecLevel: null
-			};
-		}
-		// 🔴 Read ONLY safe fields: producer.bytes_recv + receivers[].{bytes,packets,codec}.
-		// producer.source / producer.url carry clear-text camera credentials — never read.
-		type Receiver = {
-			bytes?: number;
-			packets?: number;
-			codec?: { codec_name?: string; codec_type?: string; profile?: string; level?: number };
-		};
-		const prods = (stream.producers ?? []) as Array<{ id?: number; bytes_recv?: number; receivers?: Receiver[] }>;
-		const cons = (stream.consumers ?? []) as unknown[];
-		const started = prods.filter((p) => typeof p?.id === 'number').length;
-		const bytes = prods.reduce((acc, p) => acc + (typeof p?.bytes_recv === 'number' ? p.bytes_recv : 0), 0);
-
-		// Σ receivers[].packets across all producers; pick the first video receiver's
-		// codec for static name/profile/level.
-		let packets = 0;
-		let codecName: string | null = null;
-		let codecProfile: string | null = null;
-		let codecLevel: number | null = null;
-		for (const p of prods) {
-			const receivers = Array.isArray(p?.receivers) ? p.receivers : [];
-			for (const rec of receivers) {
-				if (typeof rec?.packets === 'number') packets += rec.packets;
-				if (codecName === null && rec?.codec?.codec_type === 'video') {
-					codecName = typeof rec.codec.codec_name === 'string' ? rec.codec.codec_name : null;
-					codecProfile = typeof rec.codec.profile === 'string' ? rec.codec.profile : null;
-					codecLevel = typeof rec.codec.level === 'number' ? rec.codec.level : null;
-				}
-			}
-		}
-
+		const { info, reason } = await probeStreamRtsp(containerIp, streamName, auth, DESCRIBE_TIMEOUT_MS);
+		if (!info.active) return emptyProbe(true, `RTSP DESCRIBE: ${reason ?? 'NO_VIDEO'}`);
 		return {
-			reachable: true,
+			...emptyProbe(true),
 			streamFound: true,
-			producersConfigured: prods.length,
-			producersStarted: started,
-			consumers: Array.isArray(cons) ? cons.length : 0,
-			bytesRecv: bytes,
-			packets,
-			codecName,
-			codecProfile,
-			codecLevel
+			producersStarted: 1,
+			codecName: info.codec
 		};
-	} catch (err) {
-		return {
-			reachable: false,
-			streamFound: false,
-			producersConfigured: 0,
-			producersStarted: 0,
-			consumers: 0,
-			bytesRecv: 0,
-			packets: 0,
-			codecName: null,
-			codecProfile: null,
-			codecLevel: null,
-			error: (err as Error).message
-		};
+	} catch {
+		return emptyProbe(false, 'probe failed');
 	}
 }
 
@@ -223,7 +173,21 @@ export async function probeGo2rtc(containerIp: string, streamName: string): Prom
 // for SQLite writes (260530-bv1). Returns null when the cam is skipped
 // (no container / adaptive-idle Bambu) — exactly the cases the Influx path
 // already skips. The Influx recordMetric call below is UNCHANGED.
-function sampleGo2rtcForCam(cam: { id: number; name: string; cameraType: string; vmid: number; containerIp: string | null; streamName: string; streamMode: string | null; printState: string | null }): Promise<Go2rtcProbe | null> {
+type SampledCam = Parameters<typeof buildRtspAuth>[0] & {
+	id: number; name: string; vmid: number; containerIp: string | null; streamName: string;
+	streamMode: string | null; printState: string | null;
+};
+
+/** RTSP credentials of the camera container's go2rtc, or undefined (fail-soft). */
+export function rtspAuthFor(cam: Parameters<typeof buildRtspAuth>[0]): RtspAuth | undefined {
+	try {
+		return buildRtspAuth(cam);
+	} catch {
+		return undefined; // undecryptable secret -> DESCRIBE fails as unauthenticated
+	}
+}
+
+function sampleGo2rtcForCam(cam: SampledCam): Promise<Go2rtcProbe | null> {
 	if (!cam.containerIp || !cam.streamName) return Promise.resolve(null);
 	const isAdaptiveIdle =
 		cam.cameraType === 'bambu' &&
@@ -235,7 +199,7 @@ function sampleGo2rtcForCam(cam: { id: number; name: string; cameraType: string;
 			cam.printState === null);
 	if (isAdaptiveIdle) return Promise.resolve(null);
 
-	return probeGo2rtc(cam.containerIp, cam.streamName).then((p) => {
+	return probeGo2rtc(cam.containerIp, cam.streamName, rtspAuthFor(cam)).then((p) => {
 		const tags = {
 			camera_id: String(cam.id),
 			camera_name: cam.name,
@@ -247,9 +211,13 @@ function sampleGo2rtcForCam(cam: { id: number; name: string; cameraType: string;
 		// delta vs. the previous tick (pure, total function — cannot throw). Seed
 		// tick and counter-reset tick → null rates; recordMetric skips null fields,
 		// so no fake zeros are written. SQLite/event path (recordCamHealth) untouched.
-		const next: StreamRateSample = { bytesRecv: p.bytesRecv, packets: p.packets, tsMs: Date.now() };
-		const rates = computeStreamRates(_prevRate.get(cam.streamName), next);
-		_prevRate.set(cam.streamName, next);
+		// counters are null (unknown) -> no rates, no fake zeros.
+		let rates: { bitrateKbps: number | null; packetRatePps: number | null } = { bitrateKbps: null, packetRatePps: null };
+		if (p.bytesRecv !== null && p.packets !== null) {
+			const next: StreamRateSample = { bytesRecv: p.bytesRecv, packets: p.packets, tsMs: Date.now() };
+			rates = computeStreamRates(_prevRate.get(cam.streamName), next);
+			_prevRate.set(cam.streamName, next);
+		}
 		recordMetric({
 			measurement: 'camera_go2rtc',
 			tags,
@@ -259,15 +227,15 @@ function sampleGo2rtcForCam(cam: { id: number; name: string; cameraType: string;
 				producers_configured: p.producersConfigured,
 				producers_started: p.producersStarted,
 				consumers: p.consumers,
-				bytes_recv_total: BigInt(p.bytesRecv),
+				bytes_recv_total: p.bytesRecv === null ? null : BigInt(p.bytesRecv),
 				producer_alive: p.producersStarted > 0,
-				consumer_alive: p.consumers > 0,
+				consumer_alive: p.consumers === null ? null : p.consumers > 0,
 				error: p.error,
 				// Additive stream-quality fields (260531-3gh). codec_name kept as a
 				// FIELD (not a tag) to avoid an Influx series/schema change on the
 				// existing camera_go2rtc measurement. null rate/codec fields are
 				// skipped by recordMetric → absent on seed/reset ticks, not faked.
-				packets_total: BigInt(p.packets),
+				packets_total: p.packets === null ? null : BigInt(p.packets),
 				actual_bitrate_kbps: rates.bitrateKbps,
 				packet_rate_pps: rates.packetRatePps,
 				codec_name: p.codecName,
@@ -336,7 +304,7 @@ function recordCamHealth(
 				status,
 				errorReason,
 				producerAlive,
-				consumers: probe.consumers,
+				// consumers: not written (unknown); column keeps its default.
 				recordingEndAgeSeconds: recAge,
 				phantomAdoption: phantom,
 				lastProbedAt
@@ -349,7 +317,6 @@ function recordCamHealth(
 					status,
 					errorReason,
 					producerAlive,
-					consumers: probe.consumers,
 					recordingEndAgeSeconds: recAge,
 					phantomAdoption: phantom,
 					lastProbedAt

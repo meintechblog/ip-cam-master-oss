@@ -1,5 +1,8 @@
 import { NodeSSH } from 'node-ssh';
 import { getSettings } from './settings';
+import { settingsHost } from '$lib/server/camera-http';
+import { remoteFile, containerId } from '$lib/server/remote-process';
+import { connectProxmoxPinned } from './proxmox-host-key';
 
 /**
  * Connects to the Proxmox host via SSH using stored settings.
@@ -17,15 +20,24 @@ export async function connectToProxmox(): Promise<NodeSSH> {
 	}
 
 	// Strip port if present (API uses host:8006, SSH uses port 22)
-	host = host.replace(/:.*$/, '');
+	host = settingsHost(host);
 
 	const ssh = new NodeSSH();
-	if (password) {
-		await ssh.connect({ host, username, password });
-	} else {
-		await ssh.connect({ host, username, privateKeyPath });
+	try {
+		if (password) {
+			await connectProxmoxPinned(ssh, { host, username, password });
+		} else {
+			await connectProxmoxPinned(ssh, { host, username, privateKeyPath });
+		}
+		const python = await ssh.execCommand('command -v python3');
+		if (python.code !== 0 || !python.stdout.trim()) {
+			throw new Error('Python 3 (python3) is required on the Proxmox host for container actions. Install python3 and reconnect.');
+		}
+		return ssh;
+	} catch (error) {
+		ssh.dispose();
+		throw error;
 	}
-	return ssh;
 }
 
 /**
@@ -47,21 +59,50 @@ const TRANSIENT_DBUS_ERROR =
 export async function executeOnContainer(
 	ssh: NodeSSH,
 	vmid: number,
-	command: string
+	command: string[]
 ): Promise<{ stdout: string; stderr: string; code: number }> {
-	const escapedCommand = command.replace(/'/g, "'\\''");
+	return runContainerProcess(ssh, vmid, command);
+}
+
+/**
+ * Runs only fixed script texts, never interpolated values or concatenated data.
+ * Variable arguments belong in executeOnContainer's argv array.
+ */
+export async function runStaticScript(
+	ssh: NodeSSH,
+	vmid: number,
+	script: string
+): Promise<{ stdout: string; stderr: string; code: number }> {
+	return runContainerProcess(ssh, vmid, ['bash', '-s'], script);
+}
+
+function failureText(result: { code?: number | null; signal?: string | null }): string {
+	if (typeof result.code === 'number') return `Command failed with exit code ${result.code}`;
+	return result.signal ? `Command terminated by signal ${result.signal}` : 'Command ended with no exit code';
+}
+
+async function runContainerProcess(
+	ssh: NodeSSH,
+	vmid: number,
+	command: string[],
+	stdin = ''
+): Promise<{ stdout: string; stderr: string; code: number }> {
+	const id = containerId(vmid);
 	const maxAttempts = 3;
 	let lastError = '';
 
 	for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-		const result = await ssh.execCommand(`pct exec ${vmid} -- bash -c '${escapedCommand}'`);
-		const code = result.code ?? 0;
-
-		if (code === 0) {
-			return { stdout: result.stdout, stderr: result.stderr, code };
+		const result = await remoteFile(ssh,
+			['pct', 'exec', id, '--', ...command],
+			stdin
+		);
+		// Only an explicit exit code 0 is success; a process killed by a signal
+		// (e.g. OOM) has no code at all.
+		if (result.code === 0) {
+			return { stdout: result.stdout, stderr: result.stderr, code: 0 };
 		}
 
-		lastError = result.stderr || `Command failed with exit code ${code}`;
+		lastError = result.stderr || failureText(result);
 
 		if (attempt < maxAttempts && TRANSIENT_DBUS_ERROR.test(lastError)) {
 			await new Promise((r) => setTimeout(r, 2000));
@@ -82,16 +123,48 @@ export async function pushFileToContainer(
 	content: string,
 	remotePath: string
 ): Promise<void> {
-	const tmpPath = `/tmp/ipcam-${Date.now()}`;
-
-	// Write content to temp file on Proxmox host
-	await ssh.execCommand(`cat > ${tmpPath} << 'IPCAMEOF'\n${content}\nIPCAMEOF`);
-
-	// Push to container
-	await ssh.execCommand(`pct push ${vmid} ${tmpPath} ${remotePath}`);
-
-	// Clean up temp file
-	await ssh.execCommand(`rm ${tmpPath}`);
+	const id = containerId(vmid);
+	if (!remotePath.startsWith('/') || remotePath.includes('\0')) throw new Error('Invalid remote path');
+	// mkstemp uses mode 0600; content never appears in a shell script or argv.
+	const result = await remoteFile(ssh, ['python3', '-I', '-c', `
+import json,os,signal,subprocess,sys,tempfile
+p=json.loads(sys.stdin.buffer.read().decode("utf-8"))
+def abort(signum,frame):
+    raise SystemExit(128+signum)
+for sig in (signal.SIGHUP,signal.SIGINT,signal.SIGTERM):
+    signal.signal(sig,abort)
+path=None
+fd=None
+child=None
+try:
+    signals=(signal.SIGHUP,signal.SIGINT,signal.SIGTERM)
+    signal.pthread_sigmask(signal.SIG_BLOCK,signals)
+    try:
+        fd,path=tempfile.mkstemp(prefix="ipcam-")
+    finally:
+        signal.pthread_sigmask(signal.SIG_UNBLOCK,signals)
+    with os.fdopen(fd,"w",encoding="utf-8") as f:
+        fd=None
+        f.write(p["content"])
+    child=subprocess.Popen(["pct","push",p["vmid"],path,p["path"],"--perms","0600"])
+    if child.wait() != 0:
+        raise RuntimeError("pct push failed")
+finally:
+    for sig in (signal.SIGHUP,signal.SIGINT,signal.SIGTERM):
+        signal.signal(sig,signal.SIG_IGN)
+    if fd is not None:
+        os.close(fd)
+    if path is not None:
+        os.unlink(path)
+    if child is not None and child.poll() is None:
+        child.terminate()
+        try:
+            child.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+`], JSON.stringify({ vmid: id, path: remotePath, content }));
+	if (result.code !== 0) throw new Error(result.stderr || 'File transfer failed');
 }
 
 /**
@@ -106,15 +179,25 @@ export async function waitForContainerReady(
 	const interval = 2000;
 
 	while (Date.now() - start < timeoutMs) {
+		// Every call is bounded by what is left of the overall deadline, so a
+		// hanging pct exec is aborted there instead of blocking the loop.
+		const remaining = Math.max(1, timeoutMs - (Date.now() - start));
+		const attempt = new AbortController();
+		const timer = setTimeout(() => attempt.abort(new Error('Container not ready within timeout')), remaining);
 		try {
-			const result = await ssh.execCommand(`pct exec ${vmid} -- echo ready`);
-			if (result.stdout && result.stdout.includes('ready')) {
+			const result = await remoteFile(ssh, ['pct', 'exec', containerId(vmid), '--', 'echo', 'ready'], '', {
+				signal: attempt.signal
+			});
+			if (result.code === 0 && result.stdout && result.stdout.includes('ready')) {
 				return true;
 			}
 		} catch {
-			// Container not ready yet, continue polling
+			// Container not ready yet (or this attempt hit the deadline), continue polling
+		} finally {
+			clearTimeout(timer);
 		}
 
+		if (Date.now() - start + interval >= timeoutMs) break;
 		await new Promise((resolve) => setTimeout(resolve, interval));
 	}
 

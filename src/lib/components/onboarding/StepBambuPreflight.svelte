@@ -14,6 +14,7 @@
 		ip,
 		serialNumber,
 		accessCode,
+		credentialId = null,
 		model = 'H2C',
 		onDone,
 		onRetry
@@ -21,6 +22,8 @@
 		ip: string;
 		serialNumber: string;
 		accessCode: string;
+		/** saved Bambu login, resolved on the server when accessCode is empty. */
+		credentialId?: number | null;
 		/**
 		 * SSDP-discovered model (Phase 18 / BAMBU-A1-04). Threaded through to the
 		 * preflight route so the server picks the A1 TLS:6000 branch vs. the H2C
@@ -68,7 +71,9 @@
 			const res = await fetch('/api/onboarding/bambu/preflight', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ ip, serialNumber, accessCode, model }),
+				body: JSON.stringify(
+					accessCode ? { ip, serialNumber, accessCode, model } : { ip, serialNumber, credentialId, model }
+				),
 				signal: controller.signal
 			});
 			clearTimeout(timeoutId);

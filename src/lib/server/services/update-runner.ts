@@ -20,6 +20,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { createBackup } from './backup';
 import { writeUpdateState } from './update-state-store';
+import { replaceFile } from '../replace-file';
 
 const execFileAsync = promisify(execFile);
 
@@ -61,8 +62,7 @@ export async function ensureUpdateScriptInstalled(): Promise<void> {
 			}
 		}
 		if (shouldCopy) {
-			await fsp.copyFile(sourcePath, INSTALLED_SCRIPT_PATH);
-			await fsp.chmod(INSTALLED_SCRIPT_PATH, 0o755);
+			await replaceFile(sourcePath, INSTALLED_SCRIPT_PATH, 0o755);
 		}
 	} catch (err) {
 		console.error('[update-runner] ensureUpdateScriptInstalled failed:', err);
@@ -95,8 +95,7 @@ export async function ensureUpdaterUnitInstalled(): Promise<void> {
 		}
 		if (!shouldCopy) return;
 
-		await fsp.copyFile(sourcePath, UPDATER_UNIT_PATH);
-		await fsp.chmod(UPDATER_UNIT_PATH, 0o644);
+		await replaceFile(sourcePath, UPDATER_UNIT_PATH, 0o644);
 
 		await execFileAsync('systemctl', ['daemon-reload']);
 		await execFileAsync('systemctl', ['enable', UPDATER_UNIT_NAME]).catch(() => {
@@ -148,9 +147,14 @@ export async function spawnUpdateRun(options: SpawnUpdateRunOptions): Promise<Sp
 
 	let backupPath: string | null = null;
 	try {
-		const backup = await createBackup();
+		const backup = await createBackup(undefined, 'local'); // stays on this disk: a full disk must not stop the update
 		backupPath = backup.absPath;
 		appendFileSync(logPath, `[${hhmmss()}] Backup created: ${backup.absPath}\n`);
+		if (backup.cleaned === 'rows') {
+			appendFileSync(logPath, `[${hhmmss()}] Backup kept without VACUUM (disk full): rows cleaned, older free pages may still hold stream links\n`);
+		} else if (backup.cleaned === 'none') {
+			appendFileSync(logPath, `[${hhmmss()}] Backup kept uncleaned (disk full): it still holds the Protect stream links, like the live database\n`);
+		}
 	} catch (err) {
 		const msg = err instanceof Error ? err.message : String(err);
 		appendFileSync(

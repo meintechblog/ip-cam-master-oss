@@ -26,17 +26,10 @@
 #      latency low. Output format is mpegts on stdout so go2rtc's exec:
 #      pipe auto-detects and re-serves.
 #
-# Security:
-#   - A1 access code is passed via the A1_ACCESS_CODE env var (set in the
-#     go2rtc yaml `exec:env A1_ACCESS_CODE=...` line), NEVER as a CLI arg,
-#     because `ps ax` inside the LXC would otherwise leak it (RESEARCH §
-#     Anti-Pattern 4 / Threat T-18-07).
-#   - The only CLI arg is the printer IP, which is already known on the LAN.
-#
-# Usage:
-#   A1_ACCESS_CODE=<code> /opt/ipcm/a1-transcode.sh <printer-ip>
+# Credentials and printer address are inherited from the private systemd
+# EnvironmentFile. The optional address argument supports manual diagnostics.
 set -euo pipefail
-node /opt/ipcm/bambu-a1-camera.mjs --ip="$1" \
+node /opt/ipcm/bambu-a1-camera.mjs --ip="${1:-${A1_PRINTER_IP:?Printer IP is required}}" \
   | cat \
   | ffmpeg -nostdin -hide_banner -loglevel error \
       -probesize 5M -analyzeduration 5M \

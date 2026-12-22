@@ -2,10 +2,12 @@ import { db } from '$lib/server/db/client';
 import { events } from '$lib/server/db/schema';
 import { eq, and, gt, desc, sql } from 'drizzle-orm';
 import type { CameraEvent, EventType, EventSeverity } from '$lib/types';
+import { redactLinks } from '$lib/server/redact';
 
 export function storeEvent(
 	event: Omit<CameraEvent, 'id'>
 ): CameraEvent | null {
+	const message = redactLinks(event.message); // events go to the browser and into backups
 	// Dedup: skip if identical event already exists (same timestamp + type + message)
 	const existing = db
 		.select({ id: events.id })
@@ -14,7 +16,7 @@ export function storeEvent(
 			and(
 				eq(events.timestamp, event.timestamp),
 				eq(events.eventType, event.eventType),
-				eq(events.message, event.message)
+				eq(events.message, message)
 			)
 		)
 		.get();
@@ -27,7 +29,7 @@ export function storeEvent(
 			cameraName: event.cameraName,
 			eventType: event.eventType,
 			severity: event.severity,
-			message: event.message,
+			message,
 			source: event.source,
 			timestamp: event.timestamp
 		})

@@ -1,9 +1,10 @@
 import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { configureGo2rtc } from '$lib/server/services/onboarding';
+import { cameraErrorText } from '$lib/server/services/credential-ref';
 
 export const POST: RequestHandler = async ({ request }) => {
-	const { cameraId, skipInstall } = await request.json();
+	const { cameraId, skipInstall } = await request.json().catch(() => ({})); // invalid JSON → 400, not 500
 	if (!cameraId) {
 		return json({ success: false, error: 'cameraId erforderlich' }, { status: 400 });
 	}
@@ -11,6 +12,6 @@ export const POST: RequestHandler = async ({ request }) => {
 		await configureGo2rtc(cameraId, skipInstall === true);
 		return json({ success: true });
 	} catch (err) {
-		return json({ success: false, error: err instanceof Error ? err.message : String(err) }, { status: 500 });
+		return json({ success: false, error: cameraErrorText(err, cameraId, 'go2rtc-Konfiguration') /* fixed text, detail redacted in the log */ }, { status: 500 });
 	}
 };

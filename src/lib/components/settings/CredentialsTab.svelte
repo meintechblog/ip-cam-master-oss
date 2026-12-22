@@ -3,8 +3,8 @@
 	import { Trash2, Plus, Loader2 } from 'lucide-svelte';
 
 	type SavedCred =
-		| { id: number; name: string; type: 'mobotix'; username: string; passwordMasked: string; priority: number }
-		| { id: number; name: string; type: 'bambu'; serialNumber: string; accessCodeMasked: string; priority: number };
+		| { id: number; name: string; type: 'mobotix'; username: string; hasSecret: boolean; priority: number }
+		| { id: number; name: string; type: 'bambu'; serialNumber: string; hasSecret: boolean; priority: number };
 
 	let savedCreds = $state<SavedCred[]>([]);
 	let loading = $state(true);
@@ -124,10 +124,10 @@
 								<span class="text-text-primary text-sm font-medium">{cred.name}</span>
 								{#if cred.type === 'bambu'}
 									<span class="text-text-secondary text-xs font-mono">SN: {cred.serialNumber}</span>
-									<span class="text-text-secondary/50 text-xs">{cred.accessCodeMasked}</span>
+									<span class="text-text-secondary/50 text-xs">{cred.hasSecret ? '••••••••' : 'Access Code fehlt'}</span>
 								{:else}
 									<span class="text-text-secondary text-xs font-mono">{cred.username}</span>
-									<span class="text-text-secondary/50 text-xs">{cred.passwordMasked}</span>
+									<span class="text-text-secondary/50 text-xs">{cred.hasSecret ? '••••••••' : 'Kennwort fehlt'}</span>
 								{/if}
 							</div>
 						</div>

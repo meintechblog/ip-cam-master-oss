@@ -1,5 +1,6 @@
-// Validation for /api/discovery query parameters. subnet/start/end end up in a
-// generated bash scan script, so only strict numeric values are allowed.
+// Validation for /api/discovery query parameters: limit scans to private IPv4 ranges.
+
+import { isPrivateAddress } from '$lib/server/camera-http';
 
 export interface ScanParams {
 	subnet: string;
@@ -27,7 +28,8 @@ function parseHost(value: string | null, fallback: number, name: string): number
 /** Throws on invalid input; callers answer with 400. */
 export function parseScanParams(params: URLSearchParams): ScanParams {
 	const subnet = params.get('subnet') || '192.168.1';
-	if (!SUBNET_RE.test(subnet)) throw new Error('invalid subnet');
+	// a /24 lies completely inside or outside of each private range
+	if (!SUBNET_RE.test(subnet) || !isPrivateAddress(`${subnet}.1`)) throw new Error('invalid subnet');
 	const start = parseHost(params.get('start'), 1, 'start');
 	const end = parseHost(params.get('end'), 254, 'end');
 	if (start > end) throw new Error('invalid range');

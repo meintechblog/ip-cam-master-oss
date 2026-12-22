@@ -10,17 +10,13 @@
 import { json } from '@sveltejs/kit';
 import { writeUpdateState } from '$lib/server/services/update-state-store';
 import type { RequestHandler } from './$types';
+import { clientAddressOf, isLoopbackRequest } from '$lib/server/host-guard';
 
-const LOCAL_HOSTS = new Set(['127.0.0.1', '::1', 'localhost']);
+// Host header AND socket address must be loopback.
 
-function isLocalhostRequest(request: Request): boolean {
-	const host = request.headers.get('host') ?? '';
-	const hostname = host.split(':')[0]?.toLowerCase() ?? '';
-	return LOCAL_HOSTS.has(hostname);
-}
-
-export const POST: RequestHandler = async ({ request }) => {
-	if (!isLocalhostRequest(request)) {
+export const POST: RequestHandler = async (event) => {
+	const { request } = event;
+	if (!isLoopbackRequest(request, clientAddressOf(event))) {
 		return json({ error: 'localhost_only' }, { status: 403 });
 	}
 

@@ -87,6 +87,21 @@ describe('spawnUpdateRun (dedicated systemd unit)', () => {
 		expect(unrefMock).toHaveBeenCalledOnce();
 	});
 
+	// the log says what the local copy got when the disk was full
+	it.each([
+		['full', null],
+		['rows', /rows cleaned, older free pages may still hold stream links/],
+		['none', /kept uncleaned \(disk full\): it still holds the Protect stream links/]
+	] as const)('backup cleaning %s: log line', async (cleaned, line) => {
+		const { createBackup } = await import('./backup');
+		vi.mocked(createBackup).mockResolvedValueOnce({ filename: 't.db', absPath: '/tmp/t.db', cleaned } as never);
+		const { logPath } = await spawnUpdateRun({ preSha: 'abc', preSchemaHash: 'def' });
+		const log = readFileSync(logPath, 'utf8');
+		expect(vi.mocked(createBackup).mock.lastCall?.[1]).toBe('local');
+		if (line) expect(log).toMatch(line);
+		else expect(log).not.toMatch(/disk full/);
+	});
+
 	it('never uses {shell: true}', async () => {
 		await spawnUpdateRun({ preSha: 'abc', preSchemaHash: 'def' });
 		const [, , opts] = vi.mocked(spawn).mock.calls[0];

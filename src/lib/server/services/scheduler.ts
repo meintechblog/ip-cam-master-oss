@@ -8,6 +8,8 @@ import { startBambuSubscribers, stopBambuSubscribers } from './bambu-mqtt';
 import { startDetectionPipeline, stopDetectionPipeline } from './detection-pipeline';
 import { db } from '$lib/server/db/client';
 import { cameras, protectHubBridges } from '$lib/server/db/schema';
+import { isGo2rtcUp } from './go2rtc';
+import { checkBridgeExposure, checkSetupExposure } from './setup-exposure';
 import { eq } from 'drizzle-orm';
 
 let logScanInterval: ReturnType<typeof setInterval> | null = null;
@@ -24,6 +26,8 @@ let protectHubReconcileInterval: ReturnType<typeof setInterval> | null = null;
 // status to unhealthy; recovery on a single success is forgiving.
 let bridgeFailureCount = 0;
 
+let lastLogScanError = '';
+
 export function startScheduler(): void {
 	// SSH log scan every 60s — only if UDM/UniFi is configured
 	if (!logScanInterval) {
@@ -34,6 +38,7 @@ export function startScheduler(): void {
 				if (!settings.unifi_host) return; // silently skip — not configured yet
 
 				const events = await scanUdmLogs();
+				lastLogScanError = '';
 				if (events.length > 0) {
 					storeEvents(
 						events.map((e) => ({
@@ -49,7 +54,9 @@ export function startScheduler(): void {
 				}
 			} catch (err) {
 				// Log once, don't spam — SSH key might not be set up yet
-				console.error('[scheduler] SSH log scan failed:', (err as Error).message);
+				const message = (err as Error).message;
+				if (message !== lastLogScanError) console.error('[scheduler] SSH log scan failed:', message);
+				lastLogScanError = message;
 			}
 		}, 60_000);
 	}
@@ -85,7 +92,7 @@ export function startScheduler(): void {
 				const withContainer = allCameras.filter((c) => c.containerIp);
 
 				for (const cam of withContainer) {
-					// Check go2rtc API.
+					// Check go2rtc (RTSP OPTIONS).
 					// Adaptive-mode Bambu cameras intentionally stop go2rtc when
 					// the printer is idle (gcode_state=FINISH/IDLE/PAUSE) to free
 					// CPU/RAM in the LXC. Logging "unreachable" for that expected
@@ -103,18 +110,13 @@ export function startScheduler(): void {
 							cam.printState === null);
 
 					if (!isAdaptiveIdle) {
-						try {
-							const controller = new AbortController();
-							const timeout = setTimeout(() => controller.abort(), 3000);
-							await fetch(`http://${cam.containerIp}:1984/api/streams`, {
-								signal: controller.signal
-							});
-							clearTimeout(timeout);
-						} catch {
+						if (await isGo2rtcUp(cam.containerIp!, 3000)) {
+							await checkSetupExposure(cam);
+						} else {
 							storeHealthEvent(
 								cam.id,
 								cam.name,
-								`go2rtc unreachable on ${cam.containerIp}:1984`,
+								`go2rtc unreachable on ${cam.containerIp}:8554`,
 								'warning'
 							);
 						}
@@ -157,11 +159,12 @@ export function startScheduler(): void {
 						try {
 							const controller = new AbortController();
 							const timeout = setTimeout(() => controller.abort(), 3000);
-							const res = await fetch(`http://${bridge.containerIp}:1984/api/streams`, {
+							const res = await fetch(`http://${bridge.containerIp}:1984/api`, {
 								signal: controller.signal
 							});
 							clearTimeout(timeout);
 							if (!res.ok) throw new Error(`bridge HTTP ${res.status}`);
+							await checkBridgeExposure(bridge.containerIp);
 
 							// Success: reset 2-strike counter; recover from unhealthy.
 							bridgeFailureCount = 0;

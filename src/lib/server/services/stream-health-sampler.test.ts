@@ -23,7 +23,46 @@ vi.mock('$lib/server/db/client', () => ({
 	}
 }));
 
-import { detectTransitions } from './stream-health-sampler';
+// probeGo2rtc uses isGo2rtcUp and an RTSP DESCRIBE (no /api/streams).
+const go2rtcMocks = vi.hoisted(() => ({ apiUp: vi.fn(), health: vi.fn() }));
+vi.mock('./go2rtc', () => ({ isGo2rtcUp: go2rtcMocks.apiUp, probeStreamRtsp: go2rtcMocks.health }));
+vi.mock('./onboarding', () => ({ buildRtspAuth: vi.fn() }));
+
+import { detectTransitions, probeGo2rtc } from './stream-health-sampler';
+
+describe('probeGo2rtc', () => {
+	const auth = { username: 'user', password: 'GEHEIM-ATTRAPPE-123' };
+
+	it('API up + DESCRIBE live -> started 1, codec from SDP, counters unknown (null)', async () => {
+		go2rtcMocks.apiUp.mockResolvedValue(true);
+		go2rtcMocks.health.mockResolvedValue({ info: { active: true, codec: 'H264', audioCodec: 'PCMU', producers: 1, resolution: null }, reason: null });
+		const p = await probeGo2rtc('192.0.2.9', 'cam', auth);
+		expect(go2rtcMocks.health).toHaveBeenCalledWith('192.0.2.9', 'cam', auth, 8000);
+		expect(p).toEqual({
+			reachable: true, streamFound: true, producersConfigured: null, producersStarted: 1,
+			consumers: null, bytesRecv: null, packets: null,
+			codecName: 'H264', codecProfile: null, codecLevel: null
+		});
+	});
+
+	it('API up, no video -> reachable, producer dead', async () => {
+		go2rtcMocks.apiUp.mockResolvedValue(true);
+		go2rtcMocks.health.mockResolvedValue({ info: { active: false, codec: null, audioCodec: null, producers: 0, resolution: null }, reason: 'AUTH' });
+		const p = await probeGo2rtc('192.0.2.9', 'cam', auth);
+		expect(p.reachable).toBe(true);
+		expect(p.producersStarted).toBe(0);
+		expect(p.error).toBe('RTSP DESCRIBE: AUTH');
+	});
+
+	it('go2rtc down -> unreachable, no DESCRIBE; no secret anywhere', async () => {
+		go2rtcMocks.health.mockClear();
+		go2rtcMocks.apiUp.mockResolvedValue(false);
+		const p = await probeGo2rtc('192.0.2.9', 'cam', auth);
+		expect(p.reachable).toBe(false);
+		expect(go2rtcMocks.health).not.toHaveBeenCalled();
+		expect(JSON.stringify(p)).not.toContain('GEHEIM-ATTRAPPE-123');
+	});
+});
 
 const ctx = { cameraName: 'Balkon', recAge: 120 };
 

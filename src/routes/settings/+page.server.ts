@@ -1,21 +1,23 @@
 import type { PageServerLoad, Actions } from './$types';
 import { fail, redirect } from '@sveltejs/kit';
-import { getSettings, getSetting, saveSetting } from '$lib/server/services/settings';
-import { getUser, createUser, deleteUser, verifyPassword, isYoloMode } from '$lib/server/services/auth';
+import { getSettingsForClient, getSetting, isSecretSet, saveSetting } from '$lib/server/services/settings';
+import { getUser, createUser, deleteUser, verifyPassword, isYoloMode, createSession, setSessionCookie } from '$lib/server/services/auth';
 import { loadCatalog } from '$lib/server/orchestration/protect-hub/catalog';
 import { getBridgeStatus } from '$lib/server/orchestration/protect-hub/bridge-lifecycle';
 import { getHubState } from '$lib/server/orchestration/protect-hub/hub-state';
 
 export const load: PageServerLoad = async () => {
-	const proxmox = await getSettings('proxmox_');
-	const unifi = await getSettings('unifi_');
+	// page data go to the browser — plain values only, secrets as
+	// "stored yes/no" (the password fields stay empty, empty = unchanged).
+	const proxmox = await getSettingsForClient('proxmox_');
+	const unifi = await getSettingsForClient('unifi_');
 	const udmSshKeyPath = await getSetting('udm_ssh_key_path');
-	const udmSshPassword = await getSetting('udm_ssh_password');
+	const udmSshPasswordSet = await isSecretSet('udm_ssh_password');
 	const user = getUser();
 
 	// v1.3 Phase 19 — Protect Hub tab data block
 	const hubEnabled = (await getSetting('protect_hub_enabled')) === 'true';
-	const credsConfigured = !!(unifi.unifi_host && unifi.unifi_username && unifi.unifi_password);
+	const credsConfigured = !!(unifi.values.unifi_host && unifi.values.unifi_username && unifi.secretsSet.unifi_password);
 	const catalogState = await loadCatalog();
 	const bridge = getBridgeStatus();
 
@@ -25,12 +27,12 @@ export const load: PageServerLoad = async () => {
 	const hubState = await getHubState();
 
 	return {
-		proxmox,
-		unifi,
+		proxmox: proxmox.values,
+		proxmoxSecretsSet: proxmox.secretsSet,
+		unifi: unifi.values,
+		unifiSecretsSet: unifi.secretsSet,
 		udmSshKeyPath: udmSshKeyPath ?? '/opt/ip-cam-master/data/udm_key',
-		// Prefill the SSH root-password input so the user sees "✓ saved" (as bullets)
-		// just like the UDM Host password field a few rows above.
-		udmSshPassword: udmSshPassword ?? '',
+		udmSshPasswordSet,
 		hasUser: user !== null,
 		authUsername: user?.username ?? null,
 		isYolo: isYoloMode(),
@@ -56,7 +58,7 @@ export const load: PageServerLoad = async () => {
 };
 
 export const actions: Actions = {
-	changePassword: async ({ request }) => {
+	changePassword: async ({ request, cookies }) => {
 		const data = await request.formData();
 		const currentPassword = data.get('currentPassword')?.toString() ?? '';
 		const newPassword = data.get('newPassword')?.toString() ?? '';
@@ -76,7 +78,8 @@ export const actions: Actions = {
 			return fail(400, { authError: 'Aktuelles Passwort ist falsch.', authAction: 'changePassword' });
 		}
 
-		createUser(user.username, newPassword);
+		createUser(user.username, newPassword); // ends every session
+		setSessionCookie(cookies, createSession(user.username)); // this browser stays logged in
 		return { authSuccess: 'Passwort wurde geaendert.', authAction: 'changePassword' };
 	},
 

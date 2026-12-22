@@ -46,7 +46,8 @@ const mockGetEvents = vi.fn();
 const mockDecrypt = vi.fn((s: string) => s);
 
 vi.mock('./stream-health-sampler', () => ({
-	probeGo2rtc: (...args: unknown[]) => mockProbeGo2rtc(...args)
+	probeGo2rtc: (...args: unknown[]) => mockProbeGo2rtc(...args),
+	rtspAuthFor: () => undefined
 }));
 vi.mock('./protect-bridge', () => ({
 	fetchBootstrap: (...args: unknown[]) => mockFetchBootstrap(...args)
@@ -159,7 +160,7 @@ describe('buildCameraDebugHealth', () => {
 		expect(typeof result.probedAt).toBe('string');
 		expect(result.probedAt).not.toBe('');
 		// go2rtc probe was reused with the cam's container + stream
-		expect(mockProbeGo2rtc).toHaveBeenCalledWith('192.0.2.207', 'balkon');
+		expect(mockProbeGo2rtc).toHaveBeenCalledWith('192.0.2.207', 'balkon', undefined);
 	});
 
 	it('fail-soft — bootstrap failure folds protect to matched:false, still resolves', async () => {

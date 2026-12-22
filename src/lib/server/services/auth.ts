@@ -78,15 +78,25 @@ export function cleanupExpiredSessions(): void {
 	}
 }
 
+// sessions are not bound to a user row, so replacing or
+// deleting the single user (new password, new user, login removed) revokes
+// every session; a cookie of the old user must not keep working. The caller
+// issues a fresh session where the acting browser stays logged in.
+export function revokeAllSessions(): void {
+	sessions.clear();
+}
+
 export function createUser(username: string, password: string): void {
 	const passwordHash = hashPassword(password);
 	// Single user only (D-27): delete existing, then insert
 	db.delete(users).run();
 	db.insert(users).values({ username, passwordHash }).run();
+	revokeAllSessions();
 }
 
 export function deleteUser(): void {
 	db.delete(users).run();
+	revokeAllSessions();
 }
 
 // --- Cookie helpers ---

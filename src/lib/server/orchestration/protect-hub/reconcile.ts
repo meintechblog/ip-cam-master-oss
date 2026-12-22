@@ -32,6 +32,7 @@
 
 import { and, eq, sql } from 'drizzle-orm';
 import { randomUUID } from 'node:crypto';
+import { parse as parseYaml } from 'yaml';
 
 import { db, sqlite } from '$lib/server/db/client';
 import {
@@ -47,6 +48,7 @@ import {
 	executeOnContainer,
 	pushFileToContainer
 } from '$lib/server/services/ssh';
+import { redactLinks } from '$lib/server/redact';
 import { fetchBootstrap, normalizeMac } from '$lib/server/services/protect-bridge';
 import { discover } from './catalog';
 import {
@@ -115,6 +117,23 @@ let _dirty = false;
  */
 export function isReconcilerBusy(): boolean {
 	return _inFlight !== null;
+}
+
+/**
+ * Number of go2rtc streams in the bridge YAML built from the current DB state,
+ * i.e. what a successful reconcile deploys. Replaces counting the keys of the
+ * bridge's `/api/streams` (which listed the configured streams), no longer
+ * registered there. null when the YAML cannot be built.
+ */
+export function configuredBridgeStreamCount(): number | null {
+	try {
+		const doc = parseYaml(buildBridgeYaml(loadOutputRows(), 'stream-count')) as {
+			streams?: Record<string, unknown> | null;
+		} | null;
+		return Object.keys(doc?.streams ?? {}).length;
+	} catch {
+		return null;
+	}
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -187,6 +206,14 @@ export async function reconcile(
 // Internal: doReconcile — the 4-pass orchestration body
 // ────────────────────────────────────────────────────────────────────────────
 
+/**
+ * error text for the run log, the events and the caller. All three reach
+ * the browser and the backups, so a stream link or a login in a link quoted in it is removed.
+ */
+function errorText(err: unknown): string {
+	return redactLinks(err instanceof Error ? err.message : String(err));
+}
+
 const FINAL_YAML_PATH = '/etc/go2rtc/go2rtc.yaml';
 const MTIME_TOLERANCE_SECONDS = 2; // ±2s clock skew between Proxmox host and app VM
 
@@ -219,7 +246,7 @@ async function doReconcile(
 		// the same cached client, so this is a one-roundtrip-per-reconcile cost.
 		const discoverResult = await discover();
 		if (!discoverResult.ok) {
-			const errMsg = `discover() failed: ${discoverResult.reason} (${discoverResult.error.message})`;
+			const errMsg = `discover() failed: ${discoverResult.reason} (${errorText(discoverResult.error)})`;
 			updateRunRow(reconcileId, { status: 'error', error: errMsg });
 			emitReconcileEvent(reconcileId, 'error', errMsg, 0, null);
 			return { ok: false, status: 'error', reconcileId, error: errMsg };
@@ -286,14 +313,14 @@ async function doReconcile(
 		try {
 			ssh = await connectToProxmox();
 		} catch (err) {
-			const e = err instanceof Error ? err : new Error(String(err));
-			updateRunRow(reconcileId, { status: 'bridge_unreachable', error: e.message });
-			emitReconcileEvent(reconcileId, 'error', `bridge unreachable: ${e.message}`, rows.length, null);
+			const error = errorText(err);
+			updateRunRow(reconcileId, { status: 'bridge_unreachable', error });
+			emitReconcileEvent(reconcileId, 'error', `bridge unreachable: ${error}`, rows.length, null);
 			return {
 				ok: false,
 				status: 'bridge_unreachable',
 				reconcileId,
-				error: e.message
+				error
 			};
 		}
 
@@ -346,8 +373,8 @@ async function doReconcile(
 			// skips 99% of reconciles.
 			const tmpPath = `${FINAL_YAML_PATH}.tmp.${reconcileId}`;
 			await pushFileToContainer(ssh, bridge.vmid, yaml, tmpPath);
-			await executeOnContainer(ssh, bridge.vmid, `mv ${tmpPath} ${FINAL_YAML_PATH}`);
-			await executeOnContainer(ssh, bridge.vmid, 'systemctl restart go2rtc');
+			await executeOnContainer(ssh, bridge.vmid, ['mv', '--', tmpPath, FINAL_YAML_PATH]);
+			await executeOnContainer(ssh, bridge.vmid, ['systemctl', 'restart', 'go2rtc']);
 
 			// Update bridge cache + audit row.
 			const now = new Date().toISOString();
@@ -385,18 +412,18 @@ async function doReconcile(
 			ssh.dispose();
 		}
 	} catch (err) {
-		const e = err instanceof Error ? err : new Error(String(err));
+		const error = errorText(err);
 		// Distinguish bridge_unreachable from generic error by message shape.
 		// SSH-layer errors that surface here (after the connect succeeded)
 		// can include `pct push` / `pct exec` failures — those are still
 		// effectively "bridge unreachable" from the orchestrator's POV.
-		const isBridgeError = isLikelyBridgeError(e.message);
+		const isBridgeError = isLikelyBridgeError(error);
 		const status: 'bridge_unreachable' | 'error' = isBridgeError
 			? 'bridge_unreachable'
 			: 'error';
-		updateRunRow(reconcileId, { status, error: e.message });
-		emitReconcileEvent(reconcileId, 'error', `reconcile failed: ${e.message}`, 0, null);
-		return { ok: false, status, reconcileId, error: e.message };
+		updateRunRow(reconcileId, { status, error });
+		emitReconcileEvent(reconcileId, 'error', `reconcile failed: ${error}`, 0, null);
+		return { ok: false, status, reconcileId, error };
 	}
 }
 
@@ -629,7 +656,7 @@ async function checkMtimeFastPath(
 	if (!lastReconciledAt) return { skip: false }; // first deploy
 	let statResult: { stdout: string; stderr: string; code: number };
 	try {
-		statResult = await executeOnContainer(ssh, vmid, `stat -c "%Y" ${FINAL_YAML_PATH}`);
+		statResult = await executeOnContainer(ssh, vmid, ['stat', '-c', '%Y', '--', FINAL_YAML_PATH]);
 	} catch {
 		// stat failed — file may not exist on the bridge (defensive re-deploy).
 		return { skip: false };

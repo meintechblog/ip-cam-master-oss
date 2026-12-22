@@ -23,7 +23,8 @@
 		 * flows where no model is known yet.
 		 */
 		model?: string;
-		onSubmit: (result: { serialNumber: string; accessCode: string; model: string }) => void;
+		/** a saved login travels as `credentialId` (accessCode empty); the server resolves it. */
+		onSubmit: (result: { serialNumber: string; accessCode: string; credentialId: number | null; model: string }) => void;
 	} = $props();
 
 	type SavedBambu = { id: number; name: string; serialNumber: string | null };
@@ -37,7 +38,9 @@
 	let autoMatchedName = $state<string | null>(null);
 	let accessCodeVisible = $state(false);
 
-	let canSubmit = $derived(serialNumber.trim().length > 0 && accessCode.trim().length > 0);
+	// Saved login picked (server keeps the code) or a code typed by hand.
+	let usesSaved = $derived(selectedId !== null && accessCode.trim().length === 0);
+	let canSubmit = $derived(serialNumber.trim().length > 0 && (accessCode.trim().length > 0 || usesSaved));
 
 	$effect(() => {
 		(async () => {
@@ -93,16 +96,19 @@
 		selectedId = id;
 		try {
 			const res = await fetch(`/api/credentials/${id}`);
-			if (!res.ok) return;
+			if (!res.ok) { selectedId = null; return; }
 			const data = await res.json();
-			if (data.type === 'bambu') {
+			if (data.type === 'bambu' && data.hasSecret) {
 				// If the saved credential has no serial (global default), keep
 				// whichever serial the wizard already has (from SSDP discovery).
 				// Only overwrite when the saved credential is printer-specific.
 				if (data.serialNumber) {
 					serialNumber = data.serialNumber;
 				}
-				accessCode = data.accessCode ?? '';
+				// The code stays on the server; only the id travels on.
+				accessCode = '';
+			} else {
+				selectedId = null;
 			}
 		} finally {
 			picking = false;
@@ -111,7 +117,12 @@
 
 	function handleSubmit() {
 		if (!canSubmit) return;
-		onSubmit({ serialNumber: serialNumber.trim(), accessCode: accessCode.trim(), model });
+		onSubmit({
+			serialNumber: serialNumber.trim(),
+			accessCode: usesSaved ? '' : accessCode.trim(),
+			credentialId: usesSaved ? selectedId : null,
+			model
+		});
 	}
 </script>
 
@@ -183,7 +194,7 @@
 					autocomplete="off"
 					inputmode="text"
 					maxlength="8"
-					placeholder="z.B. 12345678"
+					placeholder={usesSaved ? 'gespeichert' : 'z.B. 12345678'}
 					class="w-full bg-bg-input border border-border rounded-lg px-3 py-2 pr-10 text-text-primary placeholder:text-text-secondary/50 focus:outline-none focus:border-accent font-mono tracking-widest"
 				/>
 				<button

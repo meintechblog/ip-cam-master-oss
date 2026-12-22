@@ -1,33 +1,31 @@
 import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { testMobotixConnection } from '$lib/server/services/onboarding';
-import { exec } from 'node:child_process';
-import { promisify } from 'node:util';
+import { basicStatus, isValidHost } from '$lib/server/camera-http';
+import { redactSecrets, resolveBasicCredential } from '$lib/server/services/credential-ref';
+import { forbiddenJson, isSameOrigin } from '$lib/server/same-origin';
 
-const execAsync = promisify(exec);
+export const POST: RequestHandler = async ({ request, url, locals }) => {
+	if (!isSameOrigin(request, url)) return forbiddenJson({ success: false, error: 'Nicht erlaubt' }); // no-store
+	const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+	const ip = typeof body.ip === 'string' ? body.ip : '';
+	const cameraType = body.cameraType;
+	if (!ip) return json({ success: false, error: 'IP erforderlich' }, { status: 400 });
+	if (!isValidHost(ip)) return json({ success: false, error: 'Invalid IP or hostname' }, { status: 400 });
 
-export const POST: RequestHandler = async ({ request }) => {
-	const { ip, username, password, cameraType } = await request.json();
-	if (!ip || !username || !password) {
-		return json({ success: false, error: 'IP, Username und Passwort erforderlich' }, { status: 400 });
-	}
+	// typed login or saved login by credentialId (resolved here).
+	const cred = resolveBasicCredential(body, ip, locals); // saved login only for a private IP
+	if (!cred.ok) return json({ success: false, error: cred.error }, { status: cred.status });
+	const { username, password } = cred;
+	const clean = (text: string) => redactSecrets(text, [password], [username]);
 
 	try {
 		if (cameraType === 'loxone') {
-			// Loxone Intercom: test HTTP MJPEG stream (stays open — never completes)
-			// Use --connect-timeout for fast fail on unreachable hosts,
-			// and longer --max-time to allow slow Intercoms to return HTTP headers.
-			// curl exits 28 on timeout but still writes %{http_code} to stdout.
+			// Only the status is needed; cancel the MJPEG body immediately.
 			let code = '000';
 			try {
-				const { stdout } = await execAsync(
-					`curl -s --basic -u "${username}:${password}" "http://${ip}/mjpg/video.mjpg" --connect-timeout 5 --max-time 10 -o /dev/null -w "%{http_code}"`,
-					{ timeout: 15000, encoding: 'utf-8' }
-				);
-				code = stdout.trim();
-			} catch (e: unknown) {
-				code = (e as any)?.stdout?.trim() || '000';
-			}
+				code = await basicStatus(ip, '/mjpg/video.mjpg', username, password, 10000);
+			} catch { /* retain timeout status */ }
 			if (code === '200') {
 				return json({
 					success: true,
@@ -46,8 +44,9 @@ export const POST: RequestHandler = async ({ request }) => {
 
 		// Mobotix: test via RTSP
 		const result = await testMobotixConnection(ip, username, password);
+		if (result.error) result.error = clean(result.error);
 		return json(result);
 	} catch (err) {
-		return json({ success: false, error: err instanceof Error ? err.message : String(err) }, { status: 500 });
+		return json({ success: false, error: clean(err instanceof Error ? err.message : String(err)) }, { status: 500 });
 	}
 };

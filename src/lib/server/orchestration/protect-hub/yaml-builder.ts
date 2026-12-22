@@ -1,3 +1,5 @@
+import { isValidHost } from '$lib/server/camera-http';
+import { GO2RTC_BRIDGE_API_ALLOW_PATHS } from '$lib/server/go2rtc-api-paths';
 /**
  * yaml-builder.ts — pure function emitting the multi-cam go2rtc YAML for the
  * Protect Hub bridge LXC.
@@ -53,8 +55,6 @@ export const STAMP_REGEX = /^# managed by ip-cam-master, reconcile-id [^\n]+\n/;
 
 const WARNING_LINE = '# WARNING: do not edit by hand — managed by ip-cam-master reconcile loop';
 
-const RECONNECT_SUFFIX = '#raw=-reconnect 1#raw=-reconnect_streamed 1#raw=-reconnect_delay_max 2';
-
 /**
  * Loxone-MJPEG source — 640x360 @ 10fps, no audio, VAAPI hardware accel.
  *
@@ -100,27 +100,12 @@ function buildLoxoneMjpegSource(rtspUrl: string): string {
 	);
 }
 
-/**
- * D-PIPE-04 verbatim: Frigate-RTSP ffmpeg source. Pure passthrough, zero
- * VAAPI cost. `-an` per L-27 (no audio in the Hub pipeline). D-PIPE-05
- * reconnect flags applied per "every output, regardless of type".
- *
- * P22-UAT 2026-05-16 note: a brief detour to `exec:ffmpeg ... -f mpegts pipe:1`
- * was attempted to skip the auto-attached `-reconnect` flags, but go2rtc 1.9.14
- * does not republish exec-MPEG-TS-pipe sources as RTSP — the producer registered
- * but never spawned on consumer demand. Reverted to the go2rtc shorthand which
- * uses the internal-RTSP relay (`exec:ffmpeg ... -f rtsp rtsp://127.0.0.1:8554/<uuid>`
- * under the hood); confirmed working for at least the UVC G6 PTZ model during
- * UAT. Some UVC G3 Instant cams still fail at the UDM-upstream side regardless
- * of the source syntax (TLS session invalidated on frame-pull) — that's a
- * UniFi-side concurrency limit we cannot work around in go2rtc.
- */
+/** Passthrough from the local native source; RTSP does not support HTTP reconnect flags. */
 function buildFrigateRtspSource(rtspUrl: string): string {
 	return (
 		`ffmpeg:${rtspUrl}` +
 		'#video=copy' +
-		'#raw=-an' +
-		`${RECONNECT_SUFFIX}`
+		'#raw=-an#raw=-rtsp_transport tcp'
 	);
 }
 
@@ -142,12 +127,12 @@ export function deriveSlug(row: OutputRow): string {
 	return `${row.mac}-${suffix}`;
 }
 
-function buildFfmpegSource(row: OutputRow): string {
+function buildFfmpegSource(row: OutputRow, source: string): string {
 	switch (row.outputType) {
 		case 'loxone-mjpeg':
-			return buildLoxoneMjpegSource(row.rtspUrl);
+			return buildLoxoneMjpegSource(source);
 		case 'frigate-rtsp':
-			return buildFrigateRtspSource(row.rtspUrl);
+			return buildFrigateRtspSource(source);
 		default: {
 			// Defensive: future output types (P22+) must extend the union AND
 			// add a branch here. TS exhaustiveness check + runtime guard.
@@ -172,14 +157,33 @@ export function buildBridgeYaml(outputs: OutputRow[], reconcileId: string): stri
 	const streams: Record<string, string[]> = {};
 	for (const row of outputs) {
 		const slug = deriveSlug(row);
-		streams[slug] = [buildFfmpegSource(row)];
+		if (!slug || /[^a-zA-Z0-9_-]/.test(slug)) throw new Error('Invalid stream slug');
+		const upstream = new URL(row.rtspUrl);
+		if (!['rtsp:', 'rtsps:'].includes(upstream.protocol) || !isValidHost(upstream.hostname.replace(/^\[|\]$/g, ''))) {
+			throw new Error('Invalid upstream RTSP URL');
+		}
+		// Native go2rtc reads upstream credentials and tokens from the private YAML.
+		// ffmpeg only sees the local stream alias in its process arguments.
+		// Preserve the previous FFmpeg behavior for self-signed upstream certificates.
+		let source = row.rtspUrl;
+		if (upstream.protocol === 'rtsps:') {
+			// Native Protect RTSPX does not use SRTP; preserve other query bytes.
+			source = source.replace(/^rtsps:/, 'rtspx:').replace(/\?([^#]*)/, (_match, query: string) => {
+				const remaining = query.split('&').filter((part) => !new URLSearchParams(part).has('enableSrtp'));
+				return remaining.length ? `?${remaining.join('&')}` : '';
+			});
+		}
+		streams[`${slug}-source`] = [source];
+		streams[slug] = [buildFfmpegSource(row, `rtsp://127.0.0.1:8554/${slug}-source`)];
 	}
 
 	// L-9 + D-API-BIND-01: api binds 0.0.0.0:1984, ui_editor false.
+	// only GO2RTC_BRIDGE_API_ALLOW_PATHS are registered (no
+	// /api/streams, /api/config; no /api/frame.jpeg or /api/ws either).
 	// rtsp.listen :8554 — the bridge serves Frigate-RTSP outputs from this
 	// port (per D-PIPE-04 consumer URL `rtsp://<bridge>:8554/<slug>-high`).
 	const config = {
-		api: { listen: '0.0.0.0:1984', ui_editor: false },
+		api: { listen: '0.0.0.0:1984', ui_editor: false, allow_paths: [...GO2RTC_BRIDGE_API_ALLOW_PATHS] },
 		rtsp: { listen: ':8554' },
 		streams,
 		ffmpeg: { bin: 'ffmpeg' },

@@ -1,7 +1,10 @@
+import { PRIVATE_ONLY_ERROR } from '$lib/server/camera-http';
 import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { runBambuPreflight, realDeps } from '$lib/server/services/bambu-preflight';
 import { BAMBU_MODEL_ALLOWLIST } from '$lib/server/services/bambu-discovery';
+import { redactSecrets, resolveBambuCredential } from '$lib/server/services/credential-ref';
+import { forbiddenJson, isSameOrigin } from '$lib/server/same-origin';
 
 /**
  * IPv4 dotted-quad validation with per-octet range check (0-255).
@@ -19,11 +22,17 @@ function isValidIPv4(value: string): boolean {
 	});
 }
 
-export const POST: RequestHandler = async ({ request }) => {
+export const POST: RequestHandler = async ({ request, url, locals }) => {
+	if (!isSameOrigin(request, url)) return forbiddenJson({ success: false, error: 'Nicht erlaubt' }); // no-store
 	const body = await request.json().catch(() => ({}) as Record<string, unknown>);
 	const ip = typeof body?.ip === 'string' ? body.ip.trim() : '';
-	const serialNumber = typeof body?.serialNumber === 'string' ? body.serialNumber.trim() : '';
-	const accessCode = typeof body?.accessCode === 'string' ? body.accessCode.trim() : '';
+	// typed access code or saved Bambu login by credentialId.
+	const cred = resolveBambuCredential(body as Record<string, unknown>, ip, locals); // saved login only for a private IP
+	if (!cred.ok && (cred.status !== 400 || cred.error === PRIVATE_ONLY_ERROR)) {
+		return json({ ok: false, error: 'INVALID_INPUT', hint: cred.error }, { status: cred.status });
+	}
+	const serialNumber = cred.ok ? cred.serialNumber : '';
+	const accessCode = cred.ok ? cred.accessCode : '';
 
 	// Phase 18 / BAMBU-A1-04: optional model param. Validated against the
 	// allowlist so an attacker cannot pass an arbitrary string through to
@@ -82,7 +91,7 @@ export const POST: RequestHandler = async ({ request }) => {
 			{
 				ok: false,
 				error: 'PRINTER_UNREACHABLE',
-				hint: err instanceof Error ? err.message : 'Unbekannter Fehler'
+				hint: redactSecrets(err instanceof Error ? err.message : 'Unbekannter Fehler', [accessCode], ['bblp'])
 			},
 			{ status: 500 }
 		);

@@ -170,18 +170,58 @@ export async function discover(): Promise<DiscoverResult> {
 	return { ok: true, insertedCams, updatedCams, insertedChannels };
 }
 
+/** Camera fields of the catalog that may reach a browser. */
+export type CatalogCam = Pick<
+	typeof cameras.$inferSelect,
+	'id' | 'name' | 'mac' | 'manufacturer' | 'modelName' | 'kind' | 'status'
+>;
+/** Channel fields of the catalog that may reach a browser. */
+export type CatalogChannel = Pick<
+	typeof protectStreamCatalog.$inferSelect,
+	'quality' | 'codec' | 'width' | 'height' | 'fps' | 'bitrate'
+>;
+
+/**
+ * Catalog for the pages (settings, cameras, wizard). Page data go to the browser, so only the listed metadata are read.
+ * `rtspUrl` is an access link (whoever has the alias opens the stream without
+ * any login) and stays on the server with the camera's login columns; the
+ * reconciler reads it from the table itself.
+ */
 export async function loadCatalog(): Promise<{
-	cams: Array<typeof cameras.$inferSelect>;
-	catalogByCamId: Record<number, Array<typeof protectStreamCatalog.$inferSelect>>;
+	cams: CatalogCam[];
+	catalogByCamId: Record<number, CatalogChannel[]>;
 	lastDiscoveredAt: number | null;
 }> {
-	const cams = db.select().from(cameras).where(eq(cameras.source, 'external')).all();
-	const catalog = db.select().from(protectStreamCatalog).all();
+	const cams = db
+		.select({
+			id: cameras.id,
+			name: cameras.name,
+			mac: cameras.mac,
+			manufacturer: cameras.manufacturer,
+			modelName: cameras.modelName,
+			kind: cameras.kind,
+			status: cameras.status
+		})
+		.from(cameras)
+		.where(eq(cameras.source, 'external'))
+		.all();
+	const catalog = db
+		.select({
+			cameraId: protectStreamCatalog.cameraId,
+			quality: protectStreamCatalog.quality,
+			codec: protectStreamCatalog.codec,
+			width: protectStreamCatalog.width,
+			height: protectStreamCatalog.height,
+			fps: protectStreamCatalog.fps,
+			bitrate: protectStreamCatalog.bitrate,
+			cachedAt: protectStreamCatalog.cachedAt
+		})
+		.from(protectStreamCatalog)
+		.all();
 
-	const catalogByCamId: Record<number, Array<typeof protectStreamCatalog.$inferSelect>> = {};
-	for (const row of catalog) {
-		if (!catalogByCamId[row.cameraId]) catalogByCamId[row.cameraId] = [];
-		catalogByCamId[row.cameraId].push(row);
+	const catalogByCamId: Record<number, CatalogChannel[]> = {};
+	for (const { cameraId, cachedAt: _cachedAt, ...channel } of catalog) {
+		(catalogByCamId[cameraId] ??= []).push(channel);
 	}
 
 	const lastDiscoveredAt =

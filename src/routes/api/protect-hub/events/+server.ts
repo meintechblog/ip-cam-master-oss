@@ -10,6 +10,7 @@
 import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { getEvents } from '$lib/server/services/events';
+import { settingsErrorText } from '$lib/server/services/settings';
 
 export const GET: RequestHandler = async ({ url }) => {
 	const limitRaw = url.searchParams.get('limit');
@@ -22,7 +23,7 @@ export const GET: RequestHandler = async ({ url }) => {
 		const result = getEvents({ source: 'protect_hub', limit });
 		return json({ ok: true, events: result.events, total: result.total });
 	} catch (err) {
-		const message = err instanceof Error ? err.message : 'Unknown error';
+		const message = settingsErrorText(err, 'Hub-Ereignisse');
 		return json({ ok: false, error: message }, { status: 500 });
 	}
 };

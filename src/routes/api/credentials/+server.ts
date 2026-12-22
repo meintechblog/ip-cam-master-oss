@@ -2,7 +2,8 @@ import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { db } from '$lib/server/db/client';
 import { credentials } from '$lib/server/db/schema';
-import { encrypt, decrypt } from '$lib/server/services/crypto';
+import { encrypt } from '$lib/server/services/crypto';
+import { hasUsableSecret } from '$lib/server/services/credential-ref';
 import { eq } from 'drizzle-orm';
 
 type CredType = 'mobotix' | 'bambu';
@@ -18,26 +19,23 @@ export const GET: RequestHandler = async () => {
 		.sort((a, b) => a.priority - b.priority)
 		.map((r) => {
 			const type = (r.type || 'mobotix') as CredType;
+			// hasSecret only, not even the length of the secret.
 			if (type === 'bambu') {
-				let pwLen = 8;
-				try { pwLen = r.accessCode ? decrypt(r.accessCode).length : 8; } catch { /* keep default */ }
 				return {
 					id: r.id,
 					name: r.name,
 					type: 'bambu' as const,
 					serialNumber: r.serialNumber ?? '',
-					accessCodeMasked: '*'.repeat(Math.min(pwLen, 12)),
+					hasSecret: hasUsableSecret(r.accessCode),
 					priority: r.priority
 				};
 			}
-			let pwLen = 0;
-			try { pwLen = decrypt(r.password).length; } catch { pwLen = 3; }
 			return {
 				id: r.id,
 				name: r.name,
 				type: 'mobotix' as const,
 				username: r.username,
-				passwordMasked: '*'.repeat(Math.min(pwLen, 12)),
+				hasSecret: hasUsableSecret(r.password),
 				priority: r.priority
 			};
 		});
@@ -45,7 +43,7 @@ export const GET: RequestHandler = async () => {
 };
 
 export const POST: RequestHandler = async ({ request }) => {
-	const body = await request.json();
+	const body = await request.json().catch(() => ({})); // invalid JSON → 400, not 500
 	const type: CredType = body.type === 'bambu' ? 'bambu' : 'mobotix';
 
 	if (!body.name) {
@@ -105,7 +103,7 @@ export const POST: RequestHandler = async ({ request }) => {
 };
 
 export const DELETE: RequestHandler = async ({ request }) => {
-	const { id } = await request.json();
+	const { id } = await request.json().catch(() => ({})); // invalid JSON → 400, not 500
 	if (!id) return json({ success: false, error: 'ID erforderlich' }, { status: 400 });
 
 	db.delete(credentials).where(eq(credentials.id, id)).run();

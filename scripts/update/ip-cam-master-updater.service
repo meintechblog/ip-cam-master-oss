@@ -16,6 +16,10 @@ StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=ip-cam-master-updater
 TimeoutStartSec=900
+# A stop (TERM) starts the rollback of update.sh: stop the app, put the old
+# packages back, start it, wait for /api/version (60 s), maybe stage 2 with npm.
+# It needs more than the default 90 s before systemd kills it.
+TimeoutStopSec=600
 # No Restart=: the script handles its own two-stage rollback. Letting
 # systemd retry would re-trigger the install path while a rollback was
 # in flight — exactly the kind of race we want to avoid.

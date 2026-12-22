@@ -81,7 +81,8 @@
 		let streamsActive = 0;
 		let protectAdopted = 0;
 		let protectConnected = 0;
-		let totalClients = 0;
+		// null = unknown for every camera (consumer list not readable).
+		let totalClients: number | null = null;
 		let cpuSum = 0;
 		let cpuCount = 0;
 		let ramUsed = 0;
@@ -100,7 +101,7 @@
 			if (c.streamInfo?.active) streamsActive++;
 			if (c.protectStatus?.isAdopted) protectAdopted++;
 			if (c.protectStatus?.state === 'CONNECTED') protectConnected++;
-			totalClients += c.connectedClients;
+			if (c.connectedClients != null) totalClients = (totalClients ?? 0) + c.connectedClients;
 
 			if (c.vmid > 0) {
 				pipelineCameras.push(c);
@@ -108,7 +109,7 @@
 				ramUsed += c.lxcMemory?.used ?? 0;
 				ramTotal += c.lxcMemory?.total ?? 0;
 
-				if (c.containerStatus !== 'running' || !c.go2rtcRunning || !c.streamInfo?.active) {
+				if (c.containerStatus !== 'running' || !c.go2rtcRunning || !c.streamInfo?.active || c.setupOutdated) {
 					problems.push(c);
 				}
 			}
@@ -276,7 +277,9 @@
 				</div>
 				<p class="text-3xl font-bold text-text-primary">{streamsActive}<span class="text-lg text-text-secondary font-normal">/{pipelineCameras.length}</span></p>
 				<div class="flex gap-3 mt-2 text-xs text-text-secondary">
-					<span>{totalClients} Client{totalClients !== 1 ? 's' : ''} verbunden</span>
+					{#if totalClients != null}
+						<span>{totalClients} Client{totalClients !== 1 ? 's' : ''} verbunden</span>
+					{/if}
 				</div>
 			</div>
 
@@ -410,7 +413,7 @@
 					<tbody>
 						{#each cameras as cam (cam.id)}
 							{@const isNative = cam.cameraType === 'mobotix-onvif'}
-							{@const allGood = isNative || (cam.containerStatus === 'running' && cam.go2rtcRunning && cam.streamInfo?.active)}
+							{@const allGood = isNative || (cam.containerStatus === 'running' && cam.go2rtcRunning && cam.streamInfo?.active && !cam.setupOutdated)}
 							<tr class="border-b border-border/50 hover:bg-bg-input/30 transition-colors">
 								<!-- Overall status dot -->
 								<td class="px-5 py-3">
@@ -453,6 +456,8 @@
 								<td class="px-5 py-3">
 									{#if isNative}
 										<span class="text-xs text-text-secondary">—</span>
+									{:else if cam.setupOutdated}
+										<span class="text-xs text-warning">alte Einrichtung</span>
 									{:else if cam.go2rtcRunning}
 										<span class="text-xs text-success">ok</span>
 									{:else}

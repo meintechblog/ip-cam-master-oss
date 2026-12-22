@@ -5,9 +5,10 @@ import { cameras } from '$lib/server/db/schema';
 import { eq } from 'drizzle-orm';
 import { createCameraContainer, configureGo2rtc, configureOnvif, getNextVmid, verifyStream } from '$lib/server/services/onboarding';
 import { addBambuSubscriber } from '$lib/server/services/bambu-mqtt';
+import { cameraErrorText } from '$lib/server/services/credential-ref';
 
 export const POST: RequestHandler = async ({ request }) => {
-	const { cameraId } = await request.json();
+	const { cameraId } = await request.json().catch(() => ({})); // invalid JSON → 400, not 500
 	if (!cameraId) return json({ success: false, error: 'cameraId required' }, { status: 400 });
 
 	const camera = db.select().from(cameras).where(eq(cameras.id, cameraId)).get() as any;
@@ -35,7 +36,7 @@ export const POST: RequestHandler = async ({ request }) => {
 		// 4. Deploy ONVIF server so UniFi Protect can auto-discover + adopt
 		await configureOnvif(cameraId, fromTemplate);
 
-		// 5. Verify go2rtc /api/streams reports the Bambu stream live
+		// 5. Verify the Bambu stream is live (RTSP DESCRIBE against go2rtc :8554)
 		const health = await verifyStream(cameraId);
 		if (!health.success) {
 			return json({
@@ -50,14 +51,14 @@ export const POST: RequestHandler = async ({ request }) => {
 		// Start MQTT subscriber for Adaptive Stream Mode (Phase 14).
 		// Fire-and-forget — failure here does not block onboarding.
 		addBambuSubscriber(cameraId).catch((err) =>
-			console.error(`[provision] bambu-mqtt subscriber failed for cam=${cameraId}:`, err)
+			cameraErrorText(err, cameraId, 'provision bambu-mqtt subscriber')
 		);
 
 		return json({ success: true, vmid, containerIp, streamName: camera.streamName, rtspUrl: health.rtspUrl });
 	} catch (err) {
 		return json({
 			success: false,
-			error: err instanceof Error ? err.message : String(err)
+			error: cameraErrorText(err, cameraId, 'Bambu-Einrichtung') /* fixed text, detail redacted in the log */
 		}, { status: 500 });
 	}
 };

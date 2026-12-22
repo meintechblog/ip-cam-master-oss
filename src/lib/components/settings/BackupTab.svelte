@@ -62,6 +62,12 @@
 				return `Datei ist keine gültige SQLite-Datenbank${detail ? ` (${detail})` : ''}.`;
 			case 'missing_required_table':
 				return `Datenbank fehlen erforderliche Tabellen${detail ? ` (${detail})` : ''}.`;
+			case 'unexpected_schema_object':
+				return `Datenbank enthält nicht erlaubte Objekte${detail ? ` (${detail})` : ''}.`;
+			case 'schema_incompatible':
+				return `Datenbank passt nicht zum Aufbau dieser Version${detail ? ` (${detail})` : ''}.`;
+			case 'misplaced_secret':
+				return `Datenbank enthält ein Zugangsgeheimnis an falscher Stelle${detail ? ` (${detail})` : ''}.`;
 			case 'confirmation_required':
 				return 'Bestätigung fehlt.';
 			case 'no_file':

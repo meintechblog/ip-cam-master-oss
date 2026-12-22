@@ -5,6 +5,7 @@ import { cameras } from '$lib/server/db/schema';
 import { eq } from 'drizzle-orm';
 import { decrypt } from './crypto';
 import { connectToProxmox, executeOnContainer } from './ssh';
+import { redactSecrets } from './credential-ref';
 
 // Adaptive Stream Mode: MQTT-driven go2rtc toggle for Bambu printers.
 // Reads print.gcode_state from device/<serial>/report, maps to live/idle group,
@@ -59,6 +60,14 @@ interface Subscriber {
 	reconnectAttempts: number;
 	lastError: BambuConnectionError | null;
 	lastMessageAt: number;
+	/** error texts for the log without the access code. */
+	redact: (text: string) => string;
+}
+
+/** Log form of an error: name plus redacted message, never the raw object. */
+function errText(err: unknown, redact: (t: string) => string = (t) => t): string {
+	if (!(err instanceof Error)) return 'error';
+	return `${err.name}: ${redact(err.message)}`;
 }
 
 const subscribers = new Map<number, Subscriber>();
@@ -66,7 +75,7 @@ const subscribers = new Map<number, Subscriber>();
 async function toggleGo2rtc(vmid: number, action: 'start' | 'stop'): Promise<void> {
 	const ssh = await connectToProxmox();
 	try {
-		await executeOnContainer(ssh, vmid, `systemctl ${action} go2rtc`);
+		await executeOnContainer(ssh, vmid, ['systemctl', action, 'go2rtc']);
 	} finally {
 		ssh.dispose();
 	}
@@ -109,7 +118,7 @@ async function handleStateChange(
 		await toggleGo2rtc(camRow.vmid, desiredGroup === 'live' ? 'start' : 'stop');
 		console.log(`[bambu-mqtt] cam=${sub.cameraId} state=${newGcodeState} → ${desiredGroup} (vmid=${camRow.vmid})`);
 	} catch (err) {
-		console.error(`[bambu-mqtt] cam=${sub.cameraId} go2rtc toggle failed:`, err);
+		console.error(`[bambu-mqtt] cam=${sub.cameraId} go2rtc toggle failed: ${errText(err, sub.redact)}`);
 	}
 }
 
@@ -176,13 +185,13 @@ export function handleMqttMessage(sub: SubscriberLike, payload: Buffer | string)
 }
 
 function attachHandlers(sub: Subscriber): void {
-	const { client, serial, cameraId } = sub;
+	const { client, serial, cameraId, redact } = sub;
 
 	client.on('connect', () => {
 		sub.reconnectAttempts = 0;
 		sub.lastError = null;
 		client.subscribe(`device/${serial}/report`, (err) => {
-			if (err) console.error(`[bambu-mqtt] cam=${cameraId} subscribe error:`, err.message);
+			if (err) console.error(`[bambu-mqtt] cam=${cameraId} subscribe error: ${errText(err, redact)}`);
 		});
 	});
 
@@ -217,7 +226,7 @@ function attachHandlers(sub: Subscriber): void {
 		} else {
 			sub.lastError = 'MQTT_DISCONNECTED';
 		}
-		console.error(`[bambu-mqtt] cam=${cameraId} error: ${err.message} → ${sub.lastError}`);
+		console.error(`[bambu-mqtt] cam=${cameraId} error: ${errText(err, redact)} → ${sub.lastError}`);
 	});
 
 	client.on('close', () => {
@@ -257,7 +266,8 @@ async function connectSubscriber(cameraId: number): Promise<void> {
 		lastGroup: 'unknown',
 		reconnectAttempts: 0,
 		lastError: null,
-		lastMessageAt: 0
+		lastMessageAt: 0,
+		redact: (t) => redactSecrets(t, [accessCode], ['bblp'])
 	};
 	subscribers.set(cameraId, sub);
 	attachHandlers(sub);
@@ -271,7 +281,7 @@ export async function startBambuSubscribers(): Promise<void> {
 		try {
 			await connectSubscriber(cam.id);
 		} catch (err) {
-			console.error(`[bambu-mqtt] cam=${cam.id} connect failed:`, err);
+			console.error(`[bambu-mqtt] cam=${cam.id} connect failed: ${err instanceof Error ? err.name : 'error'}`);
 		}
 	}
 	if (bambuCams.length > 0) {

@@ -1,5 +1,7 @@
+import { settingsHost } from '$lib/server/camera-http';
 import { NodeSSH } from 'node-ssh';
-import { getSettings, getSetting } from './settings';
+import { getSettings, udmKeyPath } from './settings';
+import { connectUdm } from './udm-host-key';
 import type { EventType, EventSeverity, EventSource } from '$lib/types';
 
 let lastScanTimestamp: string | null = null;
@@ -122,13 +124,12 @@ async function connectToUdm(): Promise<NodeSSH> {
 	if (!host) throw new Error('UniFi host not configured');
 
 	// Strip port if present
-	const sshHost = host.replace(/:.*$/, '');
+	const sshHost = settingsHost(host);
 
-	const keyPath =
-		(await getSetting('udm_ssh_key_path')) || '/opt/ip-cam-master/data/udm_key';
+	const keyPath = await udmKeyPath(); // data directory only
 
 	const ssh = new NodeSSH();
-	await ssh.connect({
+	await connectUdm(ssh, {
 		host: sshHost,
 		username: 'root',
 		privateKeyPath: keyPath
@@ -145,7 +146,7 @@ export async function scanUdmLogs(): Promise<ParsedEvent[]> {
 			'tail -500 /srv/unifi-protect/logs/cameras.thirdParty.log'
 		);
 
-		if (result.code !== null && result.code !== 0) {
+		if (result.code !== 0) {
 			console.error('UDM log read failed:', result.stderr);
 			return [];
 		}
@@ -167,14 +168,16 @@ export async function scanUdmLogs(): Promise<ParsedEvent[]> {
 }
 
 export async function fetchRawProtectLogs(lines: number = 100): Promise<string> {
+	if (!Number.isSafeInteger(lines) || lines < 1) throw new Error('Invalid line count');
 	const ssh = await connectToUdm();
 
 	try {
 		const result = await ssh.execCommand(
-			`tail -${lines} /srv/unifi-protect/logs/cameras.thirdParty.log`
+			'IFS= read -r lines; case "$lines" in ""|*[!0-9]*) exit 1;; esac; tail -n "$lines" /srv/unifi-protect/logs/cameras.thirdParty.log',
+			{ stdin: `${lines}\n` }
 		);
 
-		if (result.code !== null && result.code !== 0) {
+		if (result.code !== 0) {
 			throw new Error(`Failed to read UDM logs: ${result.stderr}`);
 		}
 

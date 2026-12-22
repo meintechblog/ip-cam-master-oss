@@ -6,13 +6,14 @@
 import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { resetPointer } from '$lib/server/orchestration/protect-hub/wizard-state';
+import { settingsErrorText } from '$lib/server/services/settings';
 
 export const POST: RequestHandler = async () => {
 	try {
 		resetPointer();
 		return json({ ok: true });
 	} catch (err) {
-		const message = err instanceof Error ? err.message : 'Unknown error';
+		const message = settingsErrorText(err, 'Assistent zurücksetzen');
 		return json({ ok: false, error: message }, { status: 500 });
 	}
 };

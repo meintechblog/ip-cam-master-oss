@@ -20,6 +20,7 @@ import type { RequestHandler } from './$types';
 import { db } from '$lib/server/db/client';
 import { protectHubBridges } from '$lib/server/db/schema';
 import { reconcile } from '$lib/server/orchestration/protect-hub/reconcile';
+import { settingsErrorText } from '$lib/server/services/settings';
 
 export const POST: RequestHandler = async () => {
 	const bridge = db
@@ -43,8 +44,7 @@ export const POST: RequestHandler = async () => {
 	// internally. Pass externalReconcileId so the runs row matches what
 	// we just returned to the caller (Plan 05 Task 1 extension).
 	void reconcile(bridge.id, 'force', reconcileId).catch((err: unknown) => {
-		const msg = err instanceof Error ? err.message : String(err);
-		console.error('[POST /api/protect-hub/reconcile] background reconcile failed:', msg);
+		settingsErrorText(err, 'Abgleich im Hintergrund');
 	});
 
 	return json({ ok: true, reconcileId }, { status: 202 });

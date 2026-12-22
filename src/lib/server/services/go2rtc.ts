@@ -1,4 +1,23 @@
+import { assertHost, hostUrl } from '$lib/server/camera-http';
+import { describeRtsp, rtspOptionsStatus } from '$lib/server/rtsps-check';
+import { GO2RTC_API_ALLOW_PATHS, GO2RTC_BRIDGE_API_ALLOW_PATHS } from '$lib/server/go2rtc-api-paths';
 import type { StreamInfo } from '$lib/types';
+
+export { GO2RTC_API_ALLOW_PATHS, GO2RTC_BRIDGE_API_ALLOW_PATHS };
+
+/** YAML `api:` block with the allow-list; `extra` lines go between listen and allow_paths. */
+export function go2rtcApiBlock(listen: string, extra: string[] = [], paths = GO2RTC_API_ALLOW_PATHS): string {
+	return ['api:', `  listen: "${listen}"`, ...extra.map((l) => `  ${l}`), '  allow_paths:',
+		...paths.map((p) => `    - ${p}`)].join('\n') + '\n';
+}
+
+/** Camera containers: API on localhost only, restricted paths. */
+const CAMERA_API_BLOCK = go2rtcApiBlock('127.0.0.1:1984');
+
+/** Ports of a camera container as seen from the LAN. */
+export const GO2RTC_RTSP_PORT = 8554;
+export const ONVIF_RTSP_PORT = 8556;
+export const ONVIF_SNAPSHOT_PORT = 8580;
 
 /**
  * Credentials that enable RTSP auth on go2rtc's port 8554.
@@ -8,12 +27,17 @@ import type { StreamInfo } from '$lib/types';
  */
 export type RtspAuth = { username: string; password: string };
 
+function assertStreamName(name: string): void {
+	if (!name || /[^a-zA-Z0-9_-]/.test(name)) throw new Error('Invalid stream name');
+}
+
 function yamlSingleQuote(s: string): string {
 	return `'${s.replace(/'/g, "''")}'`;
 }
 
-function rtspServerBlock(auth?: RtspAuth): string {
-	if (!auth) return '';
+function rtspServerBlock(auth: RtspAuth): string {
+	// go2rtc switches the login off for an empty username, so refuse instead.
+	if (!auth?.username || !auth.password) throw new Error('RTSP login required');
 	return `
 rtsp:
   listen: ":8554"
@@ -32,7 +56,7 @@ export interface Go2rtcConfigParams {
 	fps: number;
 	bitrate: number;
 	streamPath?: string; // deprecated — HTTP MJPEG URL is now generated automatically
-	rtspAuth?: RtspAuth;
+	rtspAuth: RtspAuth;
 }
 
 /**
@@ -42,21 +66,32 @@ export interface Go2rtcConfigParams {
 export function generateGo2rtcConfig(params: Go2rtcConfigParams): string {
 	const { streamName, cameraIp, username, password, width, height, fps, bitrate, rtspAuth } = params;
 	const bufsize = bitrate * 2;
-	const sourceUrl = `http://${username}:${password}@${cameraIp}/control/faststream.jpg?stream=full&fps=${fps}&needlength`;
-	const vaapiBase = `#video=h264#raw=-g ${fps}#hardware=vaapi#raw=-reconnect 1#raw=-reconnect_streamed 1#raw=-reconnect_delay_max 5`;
+	assertHost(cameraIp);
+	assertStreamName(streamName);
+	for (const value of [width, height, fps, bitrate]) {
+		if (!Number.isFinite(value) || value <= 0) throw new Error('Invalid stream settings');
+	}
+	const sourceUrl = hostUrl(cameraIp, `/control/faststream.jpg?stream=full&fps=${fps}&needlength`)
+		.replace('://', `://${encodeURIComponent(username)}:${encodeURIComponent(password)}@`);
+	const vaapiBase = `#video=h264#raw=-g ${fps}#hardware=vaapi#raw=-rtsp_transport tcp`;
 
+	// Native HTTP and RTSP sources keep credentials out of FFmpeg arguments.
 	// HQ: full resolution + audio passthrough
-	const hqVideo = `ffmpeg:${sourceUrl}${vaapiBase}#width=${width}#height=${height}#raw=-maxrate ${bitrate}k#raw=-bufsize ${bufsize}k`;
-	const audioSource = `ffmpeg:rtsp://${username}:${password}@${cameraIp}:554/stream0/mobotix.mjpeg#raw=-vn#audio=copy#raw=-rtsp_transport tcp`;
+	const hqVideo = `ffmpeg:${streamName}-source${vaapiBase}#width=${width}#height=${height}#raw=-maxrate ${bitrate}k#raw=-bufsize ${bufsize}k`;
+	const audioSource = hostUrl(cameraIp, '/stream0/mobotix.mjpeg', 'rtsp:', 554)
+		.replace('://', `://${encodeURIComponent(username)}:${encodeURIComponent(password)}@`);
 
 	// LQ: alias to HQ via local restream. Protect 1.20.7 only uses one stream
 	// and sometimes picks LQ — by pointing it at HQ, we guarantee full
 	// resolution regardless of which ONVIF profile Protect selects.
 	// go2rtc bypasses RTSP auth for localhost, so the loopback needs no creds.
-	return `streams:
+	return `${CAMERA_API_BLOCK}
+streams:
+  ${streamName}-source:
+    - ${yamlSingleQuote(sourceUrl)}
   ${streamName}:
     - ${hqVideo}
-    - ${audioSource}
+    - ${yamlSingleQuote(`${audioSource}#media=audio`)}
   ${streamName}-low:
     - rtsp://127.0.0.1:8554/${streamName}
 ${rtspServerBlock(rtspAuth)}
@@ -85,6 +120,7 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 ExecStart=/usr/local/bin/go2rtc -config /etc/go2rtc/go2rtc.yaml
+EnvironmentFile=-/etc/go2rtc/a1.env
 Restart=always
 RestartSec=5
 
@@ -110,7 +146,13 @@ export function getInstallCommands(forBambuA1 = false): string[] {
 	const base = [
 		// Debian 13 (Trixie) ships intel-media-va-driver 25.x with Arrow Lake+ support
 		'apt-get update -qq && apt-get install -y -qq ffmpeg intel-media-va-driver wget',
-		'wget -q https://github.com/AlexxIT/go2rtc/releases/latest/download/go2rtc_linux_amd64 -O /usr/local/bin/go2rtc && chmod +x /usr/local/bin/go2rtc',
+		// Pinned go2rtc release (1.9.14), downloaded to a temp file and verified
+		// and made executable before an atomic rename: a tampered or truncated
+		// download never replaces /usr/local/bin/go2rtc (the old binary stays),
+		// and the temp file is removed on any exit. To bump: check the release notes and
+		// config compatibility, hash the new asset, change version and hash
+		// together (the static-script guard forbids interpolation here).
+		"trap 'rm -f /usr/local/bin/.go2rtc.download' EXIT; rm -f /usr/local/bin/.go2rtc.download && wget -q https://github.com/AlexxIT/go2rtc/releases/download/v1.9.14/go2rtc_linux_amd64 -O /usr/local/bin/.go2rtc.download && echo '32d616af226bd731678ffde328b94cfb94e30339bfefc469cfb76323144615a6  /usr/local/bin/.go2rtc.download' | sha256sum -c --quiet - && chmod 755 /usr/local/bin/.go2rtc.download && mv -f /usr/local/bin/.go2rtc.download /usr/local/bin/go2rtc || exit 1",
 		'mkdir -p /etc/go2rtc'
 	];
 	if (forBambuA1) {
@@ -133,9 +175,13 @@ export function generateGo2rtcConfigLoxone(params: {
 	height: number;
 	fps: number;
 	bitrate: number;
-	rtspAuth?: RtspAuth;
+	rtspAuth: RtspAuth;
 }): string {
 	const { streamName, width, height, fps, bitrate, rtspAuth } = params;
+	assertStreamName(streamName);
+	for (const value of [width, height, fps, bitrate]) {
+		if (!Number.isFinite(value) || value <= 0) throw new Error('Invalid stream settings');
+	}
 	const bufsize = bitrate * 2;
 	const sourceUrl = `http://localhost:8081/mjpg/video.mjpg`;
 	// Loxone Intercom natively streams at 25fps. Cap to 15fps — a doorbell
@@ -143,7 +189,8 @@ export function generateGo2rtcConfigLoxone(params: {
 	const cappedFps = Math.min(fps, 15);
 	const vaapiBase = `#video=h264#raw=-r ${cappedFps}#raw=-g ${cappedFps}#hardware=vaapi#raw=-reconnect 1#raw=-reconnect_streamed 1#raw=-reconnect_delay_max 5`;
 
-	return `streams:
+	return `${CAMERA_API_BLOCK}
+streams:
   ${streamName}:
     - ffmpeg:${sourceUrl}${vaapiBase}#width=${width}#height=${height}#raw=-maxrate ${bitrate}k#raw=-bufsize ${bufsize}k
   ${streamName}-low:
@@ -168,17 +215,20 @@ export function generateGo2rtcConfigBambu(params: {
 	streamName: string;
 	printerIp: string;
 	accessCode: string;
-	rtspAuth?: RtspAuth;
+	rtspAuth: RtspAuth;
 }): string {
 	const { streamName, printerIp, accessCode, rtspAuth } = params;
-	const sourceUrl = `rtspx://bblp:${accessCode}@${printerIp}:322/streaming/live/1`;
+	assertStreamName(streamName);
+	const sourceUrl = hostUrl(printerIp, '/streaming/live/1', 'rtspx:', 322)
+		.replace('://', `://bblp:${encodeURIComponent(accessCode)}@`);
 	// HQ: passthrough (no transcode, 1680x1080 h264 as-is from printer).
 	// LQ: VAAPI-accelerated downscale to 840x540 for Protect grid thumbnails.
 	// Both share one RTSPS connection to the printer (go2rtc pulls HQ once,
 	// LQ re-encodes from the local HQ restream via localhost:8554).
-	return `streams:
+	return `${CAMERA_API_BLOCK}
+streams:
   ${streamName}:
-    - ${sourceUrl}#video=copy#audio=copy#reconnect_timeout=30
+    - ${yamlSingleQuote(`${sourceUrl}#video=copy#audio=copy#reconnect_timeout=30`)}
   ${streamName}-low:
     - ffmpeg:rtsp://127.0.0.1:8554/${streamName}#raw=-rtsp_transport tcp#video=h264#hardware=vaapi#width=840#height=540#raw=-g 30#raw=-maxrate 500k#raw=-bufsize 1000k
 ${rtspServerBlock(rtspAuth)}
@@ -205,7 +255,7 @@ log:
  * (RESEARCH §Gap 4 / Pitfall 2). SIGTERM gives the Node script's shutdown
  * handler a chance to close the socket cleanly.
  *
- * Access code is passed via env var, NOT CLI arg, so it does not leak via
+ * Access code is loaded from a systemd EnvironmentFile, so it does not leak via
  * `ps ax` on the LXC (RESEARCH §Anti-Pattern 4 / Threat T-18-07).
  *
  * Script deployment: lxc-assets/bambu-a1-camera.mjs → /opt/ipcm/bambu-a1-camera.mjs
@@ -215,17 +265,12 @@ export function generateGo2rtcConfigBambuA1(params: {
 	streamName: string;
 	printerIp: string;
 	accessCode: string;
-	rtspAuth?: RtspAuth;
+	rtspAuth: RtspAuth;
 }): string {
 	const { streamName, printerIp, accessCode, rtspAuth } = params;
-	// Phase 18 / CR-01: Belt-and-braces — the route handler
-	// (src/routes/api/onboarding/bambu/save-camera/+server.ts) is the primary
-	// validation gate, but enforce the same invariants here so any future
-	// caller that bypasses the route cannot reintroduce the injection sink.
-	// Access codes are exactly 8 digits; IPs are IPv4 dotted-quads. Both are
-	// interpolated into a shell-like go2rtc exec: string, so whitespace or
-	// shell/YAML meta-characters must be rejected before the concat happens.
-	if (!/^[0-9]{8}$/.test(accessCode)) {
+	assertStreamName(streamName);
+	// Validate values before the caller writes the private systemd environment file.
+	if (accessCode.length !== 8 || !/^[0-9]{8}$/.test(accessCode)) {
 		throw new Error('A1 access code must be exactly 8 digits');
 	}
 	if (!/^(\d{1,3}\.){3}\d{1,3}$/.test(printerIp)) {
@@ -238,33 +283,11 @@ export function generateGo2rtcConfigBambuA1(params: {
 	if (!octetsOk) {
 		throw new Error('A1 printer IP octets must be 0-255');
 	}
-	// Single-stream exec: pipeline. The /opt/ipcm/a1-transcode.sh wrapper
-	// (deployed alongside the .mjs by onboarding.ts) runs:
-	//
-	//   node .mjs --ip=<ip>  →  cat  →  ffmpeg -f mpegts -
-	//
-	// Why a shell wrapper instead of go2rtc's native `ffmpeg:stream_name`
-	// chaining:
-	//   - go2rtc's `ffmpeg:exec:...` merges the exec command into ffmpeg's
-	//     argv, so our `--ip=...` flag is rejected as an unknown ffmpeg
-	//     option.
-	//   - Two-stream chaining (exec raw + ffmpeg: transcode) requires the
-	//     internal ffmpeg to pull via go2rtc's RTSP server back into itself.
-	//     Even with credentials embedded in the URL, that loopback pull
-	//     consistently timed out in live testing.
-	//   - A single exec: that emits mpegts on stdout sidesteps both problems.
-	//     go2rtc auto-detects mpegts from the magic bytes and re-serves the
-	//     stream over RTSP. The transcoder script is simple bash + ffmpeg,
-	//     easy to debug outside go2rtc with `A1_ACCESS_CODE=... ./a1-transcode.sh <ip>`.
-	//
-	// Lifecycle modifiers:
-	//   #killsignal=15      → SIGTERM on shutdown (script forwards to .mjs + ffmpeg)
-	//   #killtimeout=5      → 5s grace before SIGKILL
-	const execCmd =
-		`exec:env A1_ACCESS_CODE=${accessCode} ` +
-		`/opt/ipcm/a1-transcode.sh ${printerIp}` +
-		`#killsignal=15#killtimeout=5`;
-	return `streams:
+	assertHost(printerIp);
+	// Credentials and the printer address are loaded by systemd from a private file.
+	const execCmd = 'exec:/opt/ipcm/a1-transcode.sh#killsignal=15#killtimeout=5';
+	return `${CAMERA_API_BLOCK}
+streams:
   ${streamName}:
     - ${execCmd}
 ${rtspServerBlock(rtspAuth)}
@@ -277,6 +300,7 @@ log:
  * Generates nginx config for Loxone Intercom auth-proxy.
  */
 export function generateNginxConfig(intercomIp: string, username: string, password: string): string {
+	assertHost(intercomIp);
 	const authBase64 = Buffer.from(`${username}:${password}`).toString('base64');
 
 	return `worker_processes 1;
@@ -290,7 +314,7 @@ http {
         listen 127.0.0.1:8081;
 
         location /mjpg/ {
-            proxy_pass http://${intercomIp}/mjpg/;
+            proxy_pass ${hostUrl(intercomIp, '/mjpg/')};
             proxy_set_header Authorization "Basic ${authBase64}";
             proxy_set_header Host $host;
             proxy_set_header Connection "";
@@ -322,7 +346,9 @@ export function getOnvifInstallCommands(): string[] {
 }
 
 /**
- * Generates ONVIF server config.yaml for a camera stream.
+ * Generates ONVIF server config.yaml for a camera stream. `target.ports` stays empty
+ * so onvif-server's main.js starts no raw TCP proxy to localhost; ports 8556 and 8580
+ * are served by lxc-assets/onvif-gateway.cjs.
  */
 export function generateOnvifConfig(params: {
 	streamName: string;
@@ -347,6 +373,11 @@ export function generateOnvifConfig(params: {
 		onvifPort = 8899
 	} = params;
 
+	assertStreamName(streamName);
+	if (/[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(cameraName)) {
+		throw new Error('Invalid camera name');
+	}
+
 	const lqWidth = Math.round(width / 2);
 	const lqHeight = Math.round(height / 2);
 	const lqBitrate = Math.max(500, Math.round(bitrate / 5));
@@ -355,9 +386,9 @@ export function generateOnvifConfig(params: {
   - mac: ${mac}
     ports:
       server: ${onvifPort}
-      rtsp: 8556
-      snapshot: 8580
-    name: ${cameraName}
+      rtsp: ${ONVIF_RTSP_PORT}
+      snapshot: ${ONVIF_SNAPSHOT_PORT}
+    name: ${yamlSingleQuote(cameraName)}
     uuid: ${uuid}
     highQuality:
       rtsp: /${streamName}
@@ -377,9 +408,7 @@ export function generateOnvifConfig(params: {
       quality: 1
     target:
       hostname: localhost
-      ports:
-        rtsp: 8554
-        snapshot: 1984
+      ports: {}
 `;
 }
 
@@ -505,16 +534,14 @@ console.log('ONVIF audio patch applied');
 /**
  * Generates go2rtc YAML for the Protect Hub bridge container.
  * Includes the idempotency stamp (L-8) and hello-world test stream.
- * API binds to 0.0.0.0:1984 with editor disabled (D-API-BIND-01).
+ * API binds to 0.0.0.0:1984 with editor disabled (D-API-BIND-01) and only
+ * the GO2RTC_BRIDGE_API_ALLOW_PATHS registered.
  */
 export function generateBridgeConfig(): string {
 	const reconcileId = crypto.randomUUID();
 	const ts = new Date().toISOString();
 	return `# managed by ip-cam-master, reconcile-id ${reconcileId}, ts ${ts}
-api:
-  listen: "0.0.0.0:1984"
-  ui_editor: false
-
+${go2rtcApiBlock('0.0.0.0:1984', ['ui_editor: false'], GO2RTC_BRIDGE_API_ALLOW_PATHS)}
 streams:
   test: exec:ffmpeg -re -f lavfi -i testsrc=size=640x360:rate=10 -c:v libx264 -f rtsp {output}
 
@@ -548,40 +575,143 @@ WantedBy=multi-user.target
 `;
 }
 
+const NO_STREAM: StreamInfo = { active: false, codec: null, audioCodec: null, producers: 0, resolution: null };
+
+/** First m=<kind> section of an SDP (up to the next m= line), or undefined. */
+function sdpSection(sdp: string, kind: 'video' | 'audio'): string | undefined {
+	return sdp.split(/\r?\n(?=m=)/).find((s) => s.startsWith(`m=${kind} `));
+}
+
+/** First payload type of an m= section, or undefined. */
+function sdpPayloadType(section: string): string | undefined {
+	const pt = section.split(/\r?\n/, 1)[0].trim().split(/\s+/)[3];
+	return pt && /^\d{1,3}$/.test(pt) ? pt : undefined;
+}
+
+/** Codec name of the first payload type in the first m=<kind> section, or null. */
+function sdpCodec(sdp: string, kind: 'video' | 'audio'): string | null {
+	const section = sdpSection(sdp, kind);
+	if (!section) return null;
+	const pt = sdpPayloadType(section);
+	if (!pt) return null;
+	const rtpmap = section.match(new RegExp(`^a=rtpmap:${pt}[ \\t]+([^/\\r\\n]+)`, 'm'));
+	if (rtpmap) return rtpmap[1].trim().toUpperCase();
+	// Static payload types without rtpmap (RFC 3551).
+	const staticPt: Record<string, string> = { '0': 'PCMU', '8': 'PCMA', '26': 'JPEG' };
+	return staticPt[pt] ?? null;
+}
+
 /**
- * Checks stream health via go2rtc HTTP API.
+ * Derives StreamInfo from a go2rtc RTSP DESCRIBE answer. go2rtc answers
+ * DESCRIBE only after the stream's producer delivered its medias, so an SDP
+ * with a video section means the stream is live. Resolution comes only from an
+ * explicit `a=framesize:<pt>` (for the video section's first payload type) or
+ * `a=x-dimensions:` line inside that video section (go2rtc normally sends none).
+ */
+export function streamInfoFromSdp(sdp: string): StreamInfo {
+	const video = sdpSection(sdp, 'video');
+	if (!video) return { ...NO_STREAM };
+	const pt = sdpPayloadType(video);
+	const framesize = pt ? video.match(new RegExp(`^a=framesize:${pt}[ \\t]+(\\d+)-(\\d+)`, 'm')) : null;
+	const size = framesize ?? video.match(/^a=x-dimensions:[ \t]*(\d+),[ \t]*(\d+)/m);
+	const resolution = size ? `${size[1]}x${size[2]}` : null;
+	return { active: true, codec: sdpCodec(sdp, 'video'), audioCodec: sdpCodec(sdp, 'audio'), producers: 1, resolution };
+}
+
+/**
+ * Checks stream health with an RTSP DESCRIBE against go2rtc's RTSP server
+ * (rtsp://<container>:8554/<stream>); `/api/streams` is no longer registered.
+ * `auth` = the credentials of the container's go2rtc `rtsp:`
+ * block (buildRtspAuth), omitted when rtsp_auth_enabled is false.
+ * Never throws; never puts credentials into the result.
  */
 export async function checkStreamHealth(
 	containerIp: string,
-	streamName: string
+	streamName: string,
+	auth?: RtspAuth,
+	timeoutMs = 5000
 ): Promise<StreamInfo> {
+	return (await probeStreamRtsp(containerIp, streamName, auth, timeoutMs)).info;
+}
+
+/**
+ * Why a DESCRIBE probe found no live video (fixed codes, never credentials):
+ * AUTH = credentials rejected, STREAM = go2rtc answered with an error such as
+ * 404 (unknown stream), REFUSED = port closed, TIMEOUT = no or incomplete
+ * answer in time (also: connection closed early), NO_VIDEO = SDP without a
+ * video section, INVALID = bad host/stream name.
+ */
+export type StreamProbeReason = 'AUTH' | 'STREAM' | 'REFUSED' | 'TIMEOUT' | 'NO_VIDEO' | 'INVALID';
+
+/**
+ * checkStreamHealth plus the reason when inactive (`reason` null when live).
+ * Note: go2rtc starts an idle stream's producer for a DESCRIBE and stops it
+ * again once the probe disconnects (no other consumer).
+ */
+export async function probeStreamRtsp(
+	containerIp: string,
+	streamName: string,
+	auth?: RtspAuth,
+	timeoutMs = 5000
+): Promise<{ info: StreamInfo; reason: StreamProbeReason | null }> {
 	try {
-		const response = await fetch(`http://${containerIp}:1984/api/streams`);
-		const data = await response.json();
-
-		const stream = data[streamName];
-		if (!stream) {
-			return { active: false, codec: null, audioCodec: null, producers: 0, resolution: null };
-		}
-
-		const producers = Array.isArray(stream.producers) ? stream.producers.length : 0;
-		const audioProducer = stream.producers?.find((p: any) =>
-			p.medias?.some((m: string) => m.includes('audio'))
+		assertStreamName(streamName);
+		const result = await describeRtsp(
+			containerIp, `/${streamName}`, auth?.username ?? '', auth?.password ?? '', timeoutMs, false, 8554
 		);
-		const audioCodec = audioProducer?.medias
-			?.find((m: string) => m.includes('audio'))
-			?.match(/audio,\s*\w+,\s*(.+)/)?.[1] || null;
-
-		return {
-			active: producers > 0,
-			codec: stream.producers?.[0]?.codec || null,
-			audioCodec,
-			producers,
-			resolution: stream.producers?.[0]?.resolution || null
-		};
+		if (!result.ok) return { info: { ...NO_STREAM }, reason: result.reason };
+		const info = streamInfoFromSdp(result.sdp);
+		return { info, reason: info.active ? null : 'NO_VIDEO' };
 	} catch {
-		return { active: false, codec: null, audioCodec: null, producers: 0, resolution: null };
+		return { info: { ...NO_STREAM }, reason: 'INVALID' };
 	}
+}
+
+/**
+ * True when go2rtc's RTSP server in a camera container answers at all. OPTIONS does not
+ * start a producer; a 401 (RTSP login enabled) counts as running. The HTTP API is no
+ * longer reachable from outside the container.
+ */
+export async function isGo2rtcUp(containerIp: string, timeoutMs = 3000): Promise<boolean> {
+	return (await rtspOptionsStatus(containerIp, GO2RTC_RTSP_PORT, timeoutMs)) !== null;
+}
+
+/** One JPEG of the camera's stream through the container's gateway, or null. */
+export async function fetchContainerSnapshot(
+	containerIp: string,
+	streamName: string,
+	timeoutMs = 5000
+): Promise<Buffer | null> {
+	try {
+		assertStreamName(streamName);
+		const url = hostUrl(containerIp, `/api/frame.jpeg?src=${streamName}`, 'http:', ONVIF_SNAPSHOT_PORT);
+		const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+		return res.ok ? Buffer.from(await res.arrayBuffer()) : null;
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Returns a Node.js script that makes onvif-server load the gateway module (pushed
+ * separately to src/gateway.cjs) when it starts. Own marker, so containers and
+ * templates patched by an older version get it as well. Runs after getOnvifSoapPatch.
+ */
+export function getOnvifGatewayPatch(): string {
+	return `const fs = require('fs');
+const src = '/root/onvif-server/src/onvif-server.js';
+let code = fs.readFileSync(src, 'utf8');
+const call = "require('./gateway.cjs').start(this.config);";
+if (code.includes(call)) {
+  console.log('Already patched');
+  process.exit(0);
+}
+const parts = code.split('startServer() {');
+if (parts.length !== 2) { console.error('startServer not found exactly once - aborting'); process.exit(1); }
+code = parts[0] + 'startServer() {\\n        ' + call + parts[1];
+fs.writeFileSync(src, code);
+console.log('onvif-server.js loads the gateway');
+`;
 }
 
 /**

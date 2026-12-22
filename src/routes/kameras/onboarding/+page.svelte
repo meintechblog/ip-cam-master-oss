@@ -31,6 +31,9 @@
 	let registerName = $state('');
 	let registerUser = $state('');
 	let registerPass = $state('');
+	// saved login by id; its password stays on the server.
+	let registerCredId = $state<number | null>(null);
+	let registerSavedUser = $state('');
 	let registerError = $state<string | null>(null);
 	let registerLoading = $state(false);
 
@@ -180,7 +183,7 @@
 		credPrompt = null;
 	}
 
-	type BambuCredEntry = { id: number; name: string };
+	type BambuCredEntry = { id: number; name: string; serialNumber: string };
 	type BambuCredLookup = {
 		bySerial: Map<string, BambuCredEntry>;
 		globals: BambuCredEntry[];
@@ -202,23 +205,22 @@
 			const rows = (await res.json()) as Array<{ id: number; name: string; type: string; serialNumber?: string }>;
 			for (const r of rows) {
 				if (r.type !== 'bambu') continue;
-				if (r.serialNumber) bySerial.set(r.serialNumber, { id: r.id, name: r.name });
-				else globals.push({ id: r.id, name: r.name });
+				if (r.serialNumber) bySerial.set(r.serialNumber, { id: r.id, name: r.name, serialNumber: r.serialNumber });
+				else globals.push({ id: r.id, name: r.name, serialNumber: '' });
 			}
 		} catch { /* ignore */ }
 		return { bySerial, globals };
 	}
 
-	async function fetchBambuCredentialById(id: number): Promise<{ serialNumber: string; accessCode: string } | null> {
+
+	/** Saved Bambu login with a present, decryptable code (the code itself stays on the server). */
+	async function bambuCredUsable(id: number): Promise<boolean> {
 		try {
 			const res = await fetch(`/api/credentials/${id}`);
-			if (!res.ok) return null;
+			if (!res.ok) return false;
 			const data = await res.json();
-			// Accept globals (no serial) too — caller supplies the SSDP-derived
-			// serial. Only the accessCode is mandatory here.
-			if (data.type !== 'bambu' || !data.accessCode) return null;
-			return { serialNumber: data.serialNumber ?? '', accessCode: data.accessCode };
-		} catch { return null; }
+			return data.type === 'bambu' && data.hasSecret === true;
+		} catch { return false; }
 	}
 
 	// Pipeline cameras that need the wizard
@@ -230,7 +232,8 @@
 		scanning = true;
 		discoveryThumbnails = new Map();
 		try {
-			const res = await fetch('/api/discovery?start=1&end=50');
+			// POST (same-origin check), the scan may send saved logins.
+			const res = await fetch('/api/discovery?start=1&end=50', { method: 'POST' });
 			if (res.ok) {
 				const data = await res.json();
 				discovered = data.cameras.filter((c: any) => !c.alreadyOnboarded);
@@ -249,7 +252,7 @@
 					const res = await fetch('/api/onboarding/snapshot', {
 						method: 'POST',
 						headers: { 'Content-Type': 'application/json' },
-						body: JSON.stringify({ ip: cam.ip, username: cred.username, password: cred.password, cameraType: cam.type }),
+						body: JSON.stringify({ ip: cam.ip, credentialId: cred.credentialId, cameraType: cam.type }),
 						signal: AbortSignal.timeout(15000)
 					});
 					if (res.ok) {
@@ -269,9 +272,11 @@
 	let selectedCameraType = $state('mobotix');
 	let prefillUser = $state('');
 	let prefillPass = $state('');
+	let prefillCredId = $state<number | null>(null);
 	let prefillCredName = $state('');
 
-	async function fetchCredentials(ip: string, cameraType: string): Promise<{ success: boolean; username: string; password: string; name: string }> {
+	/** Saved login that works for this camera: id + username only, never the password. */
+	async function fetchCredentials(ip: string, cameraType: string): Promise<{ success: boolean; username: string; credentialId: number | null; name: string }> {
 		try {
 			const res = await fetch('/api/credentials/test', {
 				method: 'POST',
@@ -280,10 +285,10 @@
 			});
 			if (res.ok) {
 				const data = await res.json();
-				if (data.success) return data;
+				if (data.success && data.credentialId) return data;
 			}
 		} catch { /* ignore */ }
-		return { success: false, username: '', password: '', name: '' };
+		return { success: false, username: '', credentialId: null, name: '' };
 	}
 
 	function resetRegisterForm() {
@@ -291,6 +296,8 @@
 		registerName = '';
 		registerUser = '';
 		registerPass = '';
+		registerCredId = null;
+		registerSavedUser = '';
 		registerError = null;
 		registerLoading = false;
 	}
@@ -310,13 +317,15 @@
 			const cred = await fetchCredentials(ip, selectedCameraType);
 			if (cred.success) {
 				prefillUser = cred.username;
-				prefillPass = cred.password;
+				prefillPass = '';
+				prefillCredId = cred.credentialId;
 				prefillCredName = cred.name;
 			}
 		} else {
 			// Bambu has its own credential shape (Serial + Access Code); no generic creds
 			prefillUser = '';
 			prefillPass = '';
+			prefillCredId = null;
 			prefillCredName = '';
 		}
 		selectedIp = ip;
@@ -329,6 +338,7 @@
 		prefillName = '';
 		prefillUser = '';
 		prefillPass = '';
+		prefillCredId = null;
 		prefillCredName = '';
 		selectedIp = manualBambuIp.trim();
 	}
@@ -338,11 +348,13 @@
 		registerName = name || '';
 		registerUser = '';
 		registerPass = '';
+		registerCredId = null;
 		registerError = null;
 		const cred = await fetchCredentials(ip, 'mobotix-onvif');
 		if (cred.success) {
 			registerUser = cred.username;
-			registerPass = cred.password;
+			registerSavedUser = cred.username;
+			registerCredId = cred.credentialId;
 			if (registerName) {
 				await submitRegister();
 				return;
@@ -351,7 +363,8 @@
 	}
 
 	async function submitRegister() {
-		if (!registerName || !registerUser || !registerPass || !registeringIp) {
+		const registerUsesSaved = !registerPass && registerCredId !== null && registerUser === registerSavedUser;
+		if (!registerName || !registerUser || !(registerPass || registerUsesSaved) || !registeringIp) {
 			registerError = 'Bitte alle Felder ausfüllen';
 			return;
 		}
@@ -364,8 +377,7 @@
 				body: JSON.stringify({
 					name: registerName,
 					ip: registeringIp,
-					username: registerUser,
-					password: registerPass,
+					...(registerUsesSaved ? { credentialId: registerCredId } : { username: registerUser, password: registerPass }),
 					cameraType: 'mobotix-onvif'
 				})
 			});
@@ -519,7 +531,7 @@
 					const res = await fetch('/api/onboarding/snapshot', {
 						method: 'POST',
 						headers: { 'Content-Type': 'application/json' },
-						body: JSON.stringify({ ip: cam.ip, username: cred.username, password: cred.password, cameraType: cam.type }),
+						body: JSON.stringify({ ip: cam.ip, credentialId: cred.credentialId, cameraType: cam.type }),
 						signal: AbortSignal.timeout(15000)
 					});
 					if (res.ok) {
@@ -600,15 +612,16 @@
 		// Step 0: Credentials
 		setStep(idx, 0, 'active');
 		let cred = await fetchCredentials(cam.ip, 'mobotix-onvif');
-		let username: string, password: string;
-		if (cred.success) {
+		let username: string;
+		let login: { credentialId: number } | { username: string; password: string };
+		if (cred.success && cred.credentialId) {
 			username = cred.username;
-			password = cred.password;
+			login = { credentialId: cred.credentialId };
 		} else {
 			const manual = await promptForCredentials(idx, cam.ip, 'mobotix-onvif');
 			if (!manual) throw new Error('Übersprungen — keine Zugangsdaten');
 			username = manual.username;
-			password = manual.password;
+			login = { username: manual.username, password: manual.password };
 		}
 		setStep(idx, 0, 'done', username);
 
@@ -617,7 +630,7 @@
 		const res = await fetch('/api/cameras/register', {
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ name: cam.name || cam.ip, ip: cam.ip, username, password, cameraType: 'mobotix-onvif' })
+			body: JSON.stringify({ name: cam.name || cam.ip, ip: cam.ip, ...login, cameraType: 'mobotix-onvif' })
 		});
 		const d = await res.json();
 		if (!d.success) throw new Error(d.error || 'Registrierung fehlgeschlagen');
@@ -631,15 +644,16 @@
 		// Step 0: Credentials
 		setStep(idx, stepNum, 'active');
 		let cred = await fetchCredentials(cam.ip, cam.type);
-		let username: string, password: string;
-		if (cred.success) {
+		let username: string;
+		let login: { credentialId: number } | { username: string; password: string };
+		if (cred.success && cred.credentialId) {
 			username = cred.username;
-			password = cred.password;
+			login = { credentialId: cred.credentialId };
 		} else {
 			const manual = await promptForCredentials(idx, cam.ip, cam.type);
 			if (!manual) throw new Error('Übersprungen — keine Zugangsdaten');
 			username = manual.username;
-			password = manual.password;
+			login = { username: manual.username, password: manual.password };
 		}
 		setStep(idx, stepNum, 'done', username);
 		stepNum++;
@@ -649,7 +663,7 @@
 		const testRes = await fetch('/api/onboarding/test-connection', {
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ ip: cam.ip, username, password, cameraType: cam.type }),
+			body: JSON.stringify({ ip: cam.ip, ...login, cameraType: cam.type }),
 			signal: AbortSignal.timeout(60000)
 		});
 		const testData = await testRes.json();
@@ -671,7 +685,7 @@
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify({
-				name: cam.name || cam.ip, ip: cam.ip, username, password,
+				name: cam.name || cam.ip, ip: cam.ip, ...login,
 				width: testData.width || 1280, height: testData.height || 720,
 				fps: testData.fps || 20, bitrate: testData.bitrate || 2000,
 				vmid: testData.nextVmid, cameraType: cam.type
@@ -769,16 +783,15 @@
 		setStep(idx, stepNum, 'active');
 		let serialNumber = (cam.serialNumber || '').trim();
 		let accessCode = '';
+		// a saved login travels as credentialId; the code stays on the server.
+		let credentialId: number | null = null;
 
 		// Tier 1: serial-exact match (printer-specific saved login)
 		if (serialNumber && bambuCredLookup.bySerial.has(serialNumber)) {
 			const hit = bambuCredLookup.bySerial.get(serialNumber)!;
-			const creds = await fetchBambuCredentialById(hit.id);
-			if (creds && creds.accessCode) {
-				// Saved credential's serial wins when present; otherwise keep
-				// the SSDP-derived serial we already have.
-				if (creds.serialNumber) serialNumber = creds.serialNumber;
-				accessCode = creds.accessCode;
+			if (await bambuCredUsable(hit.id)) {
+				if (hit.serialNumber) serialNumber = hit.serialNumber;
+				credentialId = hit.id;
 				setStep(idx, stepNum, 'done', `gespeichert: ${hit.name}`);
 			}
 		}
@@ -787,32 +800,28 @@
 		// (case-insensitive). User-friendly path when multiple globals exist
 		// — tag a credential "A1 Mini" and it binds to the SSDP-discovered
 		// "A1 Mini" printer without needing the serial up-front.
-		if (!accessCode && cam.name) {
+		if (credentialId === null && cam.name) {
 			const target = cam.name.trim().toLowerCase();
 			const nameMatch = bambuCredLookup.globals.find(
 				(g) => g.name.trim().toLowerCase() === target
 			);
-			if (nameMatch) {
-				const creds = await fetchBambuCredentialById(nameMatch.id);
-				if (creds && creds.accessCode) {
-					accessCode = creds.accessCode;
-					setStep(idx, stepNum, 'done', `Name-Match: ${nameMatch.name}`);
-				}
+			if (nameMatch && (await bambuCredUsable(nameMatch.id))) {
+				credentialId = nameMatch.id;
+				setStep(idx, stepNum, 'done', `Name-Match: ${nameMatch.name}`);
 			}
 		}
 
 		// Tier 2b: unique serial-less global default (user's "apply to any Bambu")
-		if (!accessCode && bambuCredLookup.globals.length === 1) {
+		if (credentialId === null && bambuCredLookup.globals.length === 1) {
 			const hit = bambuCredLookup.globals[0];
-			const creds = await fetchBambuCredentialById(hit.id);
-			if (creds && creds.accessCode) {
-				accessCode = creds.accessCode;
+			if (await bambuCredUsable(hit.id)) {
+				credentialId = hit.id;
 				setStep(idx, stepNum, 'done', `global: ${hit.name}`);
 			}
 		}
 
 		// Tier 3: manual prompt
-		if (!accessCode) {
+		if (credentialId === null) {
 			const manual = await promptForBambuCredentials(idx, cam.ip, serialNumber);
 			if (!manual) throw new Error('Übersprungen — kein Access Code');
 			serialNumber = manual.serialNumber;
@@ -831,7 +840,7 @@
 				name: cam.name || `Bambu Lab ${serialNumber.slice(-6)}`,
 				ip: cam.ip,
 				serialNumber,
-				accessCode,
+				...(credentialId !== null ? { credentialId } : { accessCode }),
 				model: cam.model ?? ''
 			})
 		});
@@ -1164,7 +1173,7 @@
 	</div>
 
 {:else if selectedIp}
-	<button onclick={() => { selectedIp = null; prefillUser = ''; prefillPass = ''; prefillCredName = ''; }} class="text-accent hover:text-accent/80 text-sm mb-4 cursor-pointer">
+	<button onclick={() => { selectedIp = null; prefillUser = ''; prefillPass = ''; prefillCredId = null; prefillCredName = ''; }} class="text-accent hover:text-accent/80 text-sm mb-4 cursor-pointer">
 		&larr; Zurück zur Auswahl
 	</button>
 	{#if prefillCredName}
@@ -1172,7 +1181,7 @@
 			Login "{prefillCredName}" automatisch erkannt und vorausgefüllt.
 		</div>
 	{/if}
-	<OnboardingWizard nextVmid={data.nextVmid} prefillIp={selectedIp} prefillUsername={prefillUser} prefillPassword={prefillPass} prefillName={prefillName} cameraType={selectedCameraType} prefillSerial={selectedSerial} prefillModel={selectedModel} />
+	<OnboardingWizard nextVmid={data.nextVmid} prefillIp={selectedIp} prefillUsername={prefillUser} prefillPassword={prefillPass} prefillCredentialId={prefillCredId} prefillName={prefillName} cameraType={selectedCameraType} prefillSerial={selectedSerial} prefillModel={selectedModel} />
 {:else}
 	<!-- Manual entry -->
 	<div class="mb-6 space-y-4">
@@ -1327,7 +1336,7 @@
 									<input
 										type="password"
 										bind:value={registerPass}
-										placeholder="Passwort"
+										placeholder={registerCredId !== null && registerUser === registerSavedUser ? 'Passwort (gespeichert)' : 'Passwort'}
 										autocomplete="off"
 										class="bg-bg-input border border-border rounded-lg px-3 py-2 text-sm text-text-primary placeholder:text-text-secondary/50 focus:outline-none focus:border-accent"
 									/>

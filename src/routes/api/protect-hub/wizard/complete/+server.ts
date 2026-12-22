@@ -18,6 +18,7 @@ import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { saveSetting } from '$lib/server/services/settings';
 import { completePointer } from '$lib/server/orchestration/protect-hub/wizard-state';
+import { settingsErrorText } from '$lib/server/services/settings';
 
 export const POST: RequestHandler = async () => {
 	try {
@@ -25,7 +26,7 @@ export const POST: RequestHandler = async () => {
 		completePointer();
 		return json({ ok: true });
 	} catch (err) {
-		const message = err instanceof Error ? err.message : 'Unknown error';
+		const message = settingsErrorText(err, 'Assistent abschließen');
 		return json({ ok: false, error: message }, { status: 500 });
 	}
 };

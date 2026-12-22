@@ -89,6 +89,7 @@ vi.mock('$lib/server/services/protect-bridge', async () => {
 
 import * as schema from '../../db/schema';
 import { buildBridgeYaml, canonicalHash } from './yaml-builder';
+import { parse as parseYaml } from 'yaml';
 
 // ────────────────────────────────────────────────────────────────────────────
 // In-memory DDL — mirrors client.ts CREATE TABLE shape and includes every
@@ -376,7 +377,7 @@ describe('reconcile (Phase 21 Plan 03)', () => {
 		if (result.ok) expect(result.status).toBe('no_op');
 		expect(mockPushFileToContainer).not.toHaveBeenCalled();
 		// stat is the only executeOnContainer call expected.
-		const cmds = mockExecuteOnContainer.mock.calls.map((c) => c[2] as string);
+		const cmds = mockExecuteOnContainer.mock.calls.map((c) => Array.isArray(c[2]) ? c[2].join(' ') : String(c[2]));
 		expect(cmds.some((c) => c.includes('stat -c'))).toBe(true);
 		expect(cmds.some((c) => c.startsWith('mv '))).toBe(false);
 		expect(cmds.some((c) => c.includes('systemctl'))).toBe(false);
@@ -584,6 +585,22 @@ describe('reconcile (Phase 21 Plan 03)', () => {
 	});
 
 	// ── HUB-RCN-10 busy gate ────────────────────────────────────────────────
+	it('configuredBridgeStreamCount — streams of the YAML built from the DB', async () => {
+		const { configuredBridgeStreamCount } = await import('./reconcile');
+		expect(configuredBridgeStreamCount()).toBe(0);
+		seedCarport({ enableLoxone: true });
+		const camRow = memDbRef.sqlite!
+			.prepare('SELECT id, mac FROM cameras')
+			.get() as { id: number; mac: string };
+		const yaml = buildBridgeYaml(
+			[{ cameraId: camRow.id, mac: camRow.mac, outputType: 'loxone-mjpeg', rtspUrl: CARPORT_RTSP_OLD }],
+			'00000000-0000-0000-0000-000000000000'
+		);
+		const expected = Object.keys((parseYaml(yaml) as { streams: Record<string, unknown> }).streams).length;
+		expect(expected).toBeGreaterThan(0);
+		expect(configuredBridgeStreamCount()).toBe(expected);
+	});
+
 	it('busy gate — isReconcilerBusy() is true mid-reconcile, false after', async () => {
 		const bridge = seedBridge();
 		seedCarport({ enableLoxone: true });
@@ -744,6 +761,30 @@ describe('reconcile (Phase 21 Plan 03)', () => {
 		expect(run.error).toContain('ETIMEDOUT');
 	});
 
+	// ── the run log and the events go to the browser and into every
+	// backup; a stream link in an error text must not get there.
+	it.each([
+		['discover()', () => mockDiscover.mockResolvedValue({ ok: false, reason: 'unknown', error: new Error(`insert failed: ${CARPORT_RTSP_NEW}, 1`) }), 'error'],
+		['SSH dial', () => mockConnectToProxmox.mockRejectedValue(new Error(`connect ETIMEDOUT ${CARPORT_RTSP_NEW}`)), 'bridge_unreachable'],
+		['deploy', () => mockPushFileToContainer.mockRejectedValue(new Error(`pct push: bad line "ffmpeg:${CARPORT_RTSP_NEW}#video=copy"`)), 'bridge_unreachable']
+	])('stream link in the error of %s is written nowhere, the rest of the text stays', async (_name, arrange, status) => {
+		const bridge = seedBridge();
+		seedCarport({ enableLoxone: true });
+		arrange();
+
+		const result = await reconcile(bridge.id, 'tick');
+
+		expect(result).toMatchObject({ ok: false, status });
+		const run = getLatestRunRow();
+		const messages = memDbRef.sqlite!.prepare("SELECT message FROM events WHERE event_type = 'reconcile_error'").all() as { message: string }[];
+		expect(messages).toHaveLength(1);
+		for (const text of [JSON.stringify(result), run.error ?? '', messages[0].message]) {
+			expect(text).not.toContain('TEST-TOKEN');
+			expect(text).toContain('rtsps://***');
+			expect(text).toMatch(/insert failed|ETIMEDOUT|pct push/);
+		}
+	});
+
 	// ── CR-1 + CR-3 atomic deploy order ─────────────────────────────────────
 	it('atomic deploy — push to .tmp.<id> then mv then systemctl restart (NOT reload-or-restart)', async () => {
 		const bridge = seedBridge();
@@ -766,12 +807,12 @@ describe('reconcile (Phase 21 Plan 03)', () => {
 		const execOrders = mockExecuteOnContainer.mock.invocationCallOrder;
 
 		const mvIdx = execCalls.findIndex(
-			(c) => typeof c[2] === 'string' && (c[2] as string).startsWith('mv ')
+			(c) => Array.isArray(c[2]) && c[2][0] === 'mv'
 		);
 		const restartIdx = execCalls.findIndex(
 			(c) =>
-				typeof c[2] === 'string' &&
-				(c[2] as string).includes('systemctl restart go2rtc')
+				Array.isArray(c[2]) &&
+				c[2].join(' ') === 'systemctl restart go2rtc'
 		);
 		expect(mvIdx).toBeGreaterThanOrEqual(0);
 		expect(restartIdx).toBeGreaterThanOrEqual(0);
@@ -789,8 +830,8 @@ describe('reconcile (Phase 21 Plan 03)', () => {
 
 		// And the mv arg must rename FROM the same .tmp.<reconcileId> we pushed TO.
 		const tmpPath = pushArgs[3] as string;
-		const mvCmd = execCalls[mvIdx][2] as string;
-		expect(mvCmd).toBe(`mv ${tmpPath} /etc/go2rtc/go2rtc.yaml`);
+		const mvCmd = execCalls[mvIdx][2];
+		expect(mvCmd).toEqual(['mv', '--', tmpPath, '/etc/go2rtc/go2rtc.yaml']);
 	});
 
 	// ── T-21-05 audit invariants ────────────────────────────────────────────

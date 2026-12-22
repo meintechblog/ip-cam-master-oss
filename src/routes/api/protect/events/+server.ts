@@ -4,6 +4,7 @@ import { getEvents } from '$lib/server/services/events';
 import { db } from '$lib/server/db/client';
 import { events } from '$lib/server/db/schema';
 import type { EventSeverity, EventType } from '$lib/types';
+import { settingsErrorText } from '$lib/server/services/settings';
 
 export const GET: RequestHandler = async ({ url }) => {
 	const cameraIdParam = url.searchParams.get('cameraId');
@@ -28,7 +29,7 @@ export const GET: RequestHandler = async ({ url }) => {
 		const result = getEvents(filters);
 		return json({ events: result.events, total: result.total });
 	} catch (err) {
-		const message = err instanceof Error ? err.message : 'Unknown error';
+		const message = settingsErrorText(err, 'Ereignisse laden');
 		return json({ events: [], total: 0, error: message }, { status: 500 });
 	}
 };
@@ -38,7 +39,7 @@ export const DELETE: RequestHandler = async () => {
 		db.delete(events).run();
 		return json({ success: true });
 	} catch (err) {
-		const message = err instanceof Error ? err.message : 'Unknown error';
+		const message = settingsErrorText(err, 'Ereignisse löschen');
 		return json({ success: false, error: message }, { status: 500 });
 	}
 };

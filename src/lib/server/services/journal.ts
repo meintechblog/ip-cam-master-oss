@@ -54,7 +54,7 @@ export async function readJournal(
 		});
 }
 
-function normalizeMessage(msg: unknown): string {
+export function normalizeMessage(msg: unknown): string {
 	// systemd emits MESSAGE as an array of byte values when the payload contains non-UTF-8 bytes
 	if (typeof msg === 'string') return msg;
 	if (Array.isArray(msg)) return Buffer.from(msg).toString('utf8');

@@ -169,7 +169,9 @@
 					<p class="text-xs text-white/40">
 						producers {data.layers.go2rtc.producersStarted}{data.layers.go2rtc.producersConfigured != null
 							? `/${data.layers.go2rtc.producersConfigured}`
-							: ''} · consumers {data.layers.go2rtc.consumers} · recv {fmtBytes(data.layers.go2rtc.bytesRecv)}
+							: ''}{data.layers.go2rtc.codecName ? ` · ${data.layers.go2rtc.codecName}` : ''}{data.layers.go2rtc.consumers != null
+							? ` · consumers ${data.layers.go2rtc.consumers}`
+							: ''}{data.layers.go2rtc.bytesRecv != null ? ` · recv ${fmtBytes(data.layers.go2rtc.bytesRecv)}` : ''}
 					</p>
 					{#if data.layers.go2rtc.error}
 						<p class="text-xs text-red-400/80">{data.layers.go2rtc.error}</p>
@@ -222,7 +224,9 @@
 					</div>
 					{#if data.layers.snapshot}
 						<p class="text-xs text-white/40">
-							producer {data.layers.snapshot.producerAlive ? 'alive' : 'dead'} · consumers {data.layers.snapshot.consumers} · zuletzt
+							producer {data.layers.snapshot.producerAlive ? 'alive' : 'dead'}{data.layers.snapshot.consumers != null
+								? ` · consumers ${data.layers.snapshot.consumers}`
+								: ''} · zuletzt
 							{new Date(data.layers.snapshot.lastProbedAt).toLocaleTimeString('de-DE')}
 						</p>
 					{/if}

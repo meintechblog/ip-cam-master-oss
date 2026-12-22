@@ -1,5 +1,7 @@
 # IP-Cam-Master
 
+> **Security update v1.5 – existing installations: run the install command once.** Installations made with an earlier install command cannot update from inside the app (the button reports "dirty tree"). After this update the button **Jetzt updaten** works again for later versions. See [Installation](#installation) and the [CHANGELOG](CHANGELOG.md).
+
 One-click camera onboarding for UniFi Protect. Discover cameras in the network, and the app handles everything — container creation, stream transcoding, ONVIF wrapping, and Protect adoption.
 
 Built for self-hosters who want to integrate non-ONVIF cameras (Mobotix, Loxone Intercom, Bambu Lab printers) into UniFi Protect without manual setup.
@@ -15,7 +17,7 @@ Built for self-hosters who want to integrate non-ONVIF cameras (Mobotix, Loxone 
 - **Dual-Stream Output** — Each camera outputs HQ (full resolution + audio) and LQ (half resolution, lower bitrate) streams for UniFi Protect timeline/thumbnails
 - **Native ONVIF Support** — Cameras with built-in ONVIF are registered without containers
 - **Live Dashboard** — Snapshot preview, service pipeline status, LXC resources, UniFi Protect connection with real-time event logging
-- **Camera Probing** — Live FPS, model (e.g., MOBOTIX S15D-Sec), firmware version, codec directly from camera
+- **Camera Probing** — announced FPS (from RTSP SDP), model (e.g., MOBOTIX S15D-Sec), firmware version, codec directly from camera
 - **Container Management** — Start, stop, restart, delete LXC containers from the UI
 - **Container Health Checks** — Automatic monitoring of go2rtc and ONVIF server status every 5 minutes with event logging on failure
 - **Dynamic Proxmox Config** — Storage and bridge dropdowns loaded from Proxmox API with disk space info
@@ -83,7 +85,7 @@ Bambu printers expose their live camera as **RTSPS on TCP 322** in **LAN Mode Li
 
 1. **go2rtc is the sole RTSPS consumer** of the printer — UniFi Protect only ever talks to go2rtc's :8554 restream, **never** to the printer's port 322 directly. This protects the printer's fragile Live555 server from multi-client load.
 2. **Single TCP connection to the printer** — the `<name>-low` substream is a go2rtc-internal alias, not a second pull. One producer, two consumer endpoints.
-3. **No credential leakage to UniFi Protect** — Protect authenticates against the LXC's ONVIF server (anonymous), not the printer. Access Code stays encrypted in the app's DB and in the container-local `/etc/go2rtc/go2rtc.yaml`.
+3. **Protect never talks to the printer** — Protect connects to the LXC's ONVIF server and go2rtc restream, not to the printer. Protect's adoption dialog uses the printer's Access Code as RTSP password. The Access Code is stored encrypted in the app's DB; inside the container it sits in `/etc/go2rtc/go2rtc.yaml`; go2rtc's API on port 1984 no longer serves the configuration or the stream sources (containers set up with older versions still do until set up again) — see *Known limitations* in the [CHANGELOG](CHANGELOG.md) and keep the containers in a restricted network segment.
 4. **Same LXC template as Mobotix** — `ipcm-base` gets cloned; no Bambu-specific template. VAAPI passthrough stays configured (unused by Bambu, present for mixed-camera setups).
 
 **Pre-flight before provisioning** — four distinct error states surfaced in the UI instead of one opaque failure:
@@ -140,15 +142,9 @@ Then in the IP-Cam-Master web UI:
 - On success, the app allocates a VMID, clones an LXC from the `ipcm-base` template, deploys `go2rtc.yaml` with `rtspx://` passthrough, starts go2rtc + ONVIF server
 - UniFi Protect auto-discovers the new ONVIF device within ~1 min; click **Adopt** in Protect
 
-**⚠ UniFi Protect adoption — Port 1984 beachten:**
+**UniFi Protect ports:**
 
-When manually adding the camera in Protect (or re-adopting after a Protect update), use the **container IP with port 1984** (go2rtc's API port), not just the bare IP:
-
-```
-192.168.x.y:1984
-```
-
-Port 1984 is where go2rtc's ONVIF-compatible endpoint lives. Without the port, Protect may find the ONVIF server on port 8899 but fail to negotiate the stream correctly. If Protect loses the camera after a firmware update, remove it and re-add with `<container-ip>:1984`.
+Protect talks to the container's ONVIF server (port 8899) and pulls the video over RTSP (port 8554). The ONVIF server announces port 8556, which passes the RTSP connection on to go2rtc on 8554; both ask for the login. Port 8580 serves a still image of this one camera without a login. go2rtc's own API (port 1984) listens only on `127.0.0.1` inside camera containers; on the hub bridge it serves Loxone MJPEG without authentication, see *Known limitations* in the [CHANGELOG](CHANGELOG.md). If Protect loses the camera after a firmware update, remove it and adopt it again.
 
 **⚠ Firmware caveats:**
 
@@ -163,7 +159,7 @@ Port 1984 is where go2rtc's ONVIF-compatible endpoint lives. Without the port, P
 3. **Connection test** — probes camera RTSP stream, shows live snapshot
 4. **Container creation** — Debian 12 LXC on Proxmox with VAAPI passthrough, named `cam-<name>`
 5. **Service setup** — installs go2rtc (MJPEG→H.264 VAAPI), ONVIF server (with correct device naming), both as systemd services
-6. **Stream verification** — go2rtc API health check, RTSP URL displayed
+6. **Stream verification** — RTSP check of the stream, RTSP URL displayed
 
 ### Camera Dashboard
 
@@ -172,7 +168,7 @@ Each camera gets a full-width card with:
 - **Live snapshot** (refreshes every 10s, directly from camera)
 - **LXC panel** — CPU/RAM bars, IP, MAC address, hostname, start/stop/restart/delete buttons
 - **Service pipeline** — Kamera ► go2rtc ► ONVIF ► UniFi Protect with green/red status indicators
-- **Camera details** — Model (MOBOTIX S15D-Sec), firmware (MX-V4.4.2.73), live FPS, codec
+- **Camera details** — Model (MOBOTIX S15D-Sec), firmware (MX-V4.4.2.73), announced FPS, codec
 - **go2rtc details** — Transcode info, VAAPI, bitrate, connected clients
 - **UniFi Protect** — Connection status (detected via GStreamer user agent), active streams
 - **Editable name** — Click pencil icon, updates DB + LXC hostname
@@ -214,6 +210,7 @@ Same command for **updates** (detects existing VM, pulls latest, rebuilds) and *
 - **Proxmox VE 8.x** host (x86_64 only — no ARM support)
 - **Intel GPU with VAAPI** on the Proxmox host (`/dev/dri/renderD128` must exist)
 - Debian 12 LXC template: `pveam download local debian-12-standard_12.12-1_amd64.tar.zst`
+- **Python 3** on the Proxmox host (`apt install python3`) — used for container actions
 
 ### Why Intel VAAPI? Why not Software / ARM / Nvidia?
 
@@ -308,12 +305,12 @@ Standard logins tried in priority order when onboarding cameras. Stored AES-256-
 
 ### RTSP Stream Auth
 
-Every container's go2rtc can lock its RTSP-Server (`:8554`) with the camera's own credentials. Enable per camera from the detail card ("RTSP-Auth aktivieren"):
+Every container's go2rtc requires a login on its RTSP server (`:8554`, and `:8556` for UniFi Protect). There is no switch to turn it off: without a login go2rtc would let any device on the LAN watch the stream and publish into it.
 
 - **Mobotix/Loxone:** container uses the camera's HTTP login as the RTSP user/pass
-- **Bambu:** container uses the printer's serial as username and the access code as password
+- **Bambu:** container uses the fixed username `bambu` and the printer's access code as password
 
-When enabled, the card shows the credentials you need in UniFi Protect's adoption dialog (ONVIF tab) and provides a one-click copy of the full `rtsp://user:pass@host:8554/stream` URL for VLC/ffmpeg testing. New onboardings opt in automatically; existing cameras require a manual re-adoption in Protect after flipping the switch.
+The camera card shows the credentials you need in UniFi Protect's adoption dialog (ONVIF tab) and provides a one-click copy of the full `rtsp://user:pass@host:8554/stream` URL for VLC/ffmpeg testing. Containers set up without a login by an older version are marked in the dashboard; **Neu einrichten** on the camera card adds it. If the camera was added to Protect with the same login, the picture comes back by itself. With a different login Protect still shows the camera as connected, but the picture stands still: reconnect the camera in Protect with the login from the camera card. A setup stops with an error if no complete login is stored for the camera.
 
 ### Auto-Update
 

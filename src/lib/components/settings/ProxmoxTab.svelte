@@ -2,12 +2,19 @@
 	import InlineAlert from '$lib/components/ui/InlineAlert.svelte';
 	import { Loader2 } from 'lucide-svelte';
 	import type { ProxmoxSettings } from '$lib/types';
+	import ClearSecretButton from './ClearSecretButton.svelte';
 
-	let { initialValues = {} }: { initialValues: Partial<ProxmoxSettings> } = $props();
+	// the token secret never comes to the browser; `secretsSet` only
+	// says whether one is stored. Empty field on save = keep the stored secret.
+	let {
+		initialValues = {},
+		secretsSet = {}
+	}: { initialValues: Partial<ProxmoxSettings>; secretsSet?: Record<string, boolean> } = $props();
 
 	let proxmox_host = $state(initialValues.proxmox_host ?? '');
 	let proxmox_token_id = $state(initialValues.proxmox_token_id ?? '');
-	let proxmox_token_secret = $state(initialValues.proxmox_token_secret ?? '');
+	let proxmox_token_secret = $state('');
+	let tokenSecretStored = $state(secretsSet.proxmox_token_secret === true);
 	let proxmox_storage = $state(initialValues.proxmox_storage ?? 'local-lvm');
 	let proxmox_bridge = $state(initialValues.proxmox_bridge ?? 'vmbr0');
 
@@ -36,7 +43,7 @@
 
 	// Auto-load options when credentials are present
 	$effect(() => {
-		if (proxmox_host && proxmox_token_id && proxmox_token_secret && !optionsLoaded) {
+		if (proxmox_host && proxmox_token_id && (proxmox_token_secret || tokenSecretStored) && !optionsLoaded) {
 			loadOptions();
 		}
 	});
@@ -59,6 +66,20 @@
 			});
 
 			const data = await res.json();
+			if (!res.ok || !data.saved) {
+				feedback = { type: 'error', message: data.error || 'Fehler beim Speichern.' };
+				return;
+			}
+			if (proxmox_token_secret) {
+				tokenSecretStored = true;
+				proxmox_token_secret = '';
+			}
+			// A new host drops the token secret stored for the old one.
+			if (Array.isArray(data.cleared) && data.cleared.includes('proxmox_token_secret')) {
+				tokenSecretStored = false;
+				feedback = { type: 'error', message: 'Gespeichert. Neuer Host: das gespeicherte Token-Secret wurde entfernt, bitte neu eingeben.' };
+				return;
+			}
 
 			if (data.validation?.valid) {
 				feedback = {
@@ -93,7 +114,19 @@
 	</div>
 
 	<div>
-		<label for="proxmox_token_id" class="block text-sm font-medium text-text-secondary mb-1">API Token ID</label>
+		<p class="text-xs text-text-secondary mb-1">
+			Der SSH-Host-Schlüssel wird beim ersten Login gespeichert. Nach Tausch oder Neuinstallation des Proxmox-Hosts hier den neuen annehmen; sonst kann sich ein anderes Gerät als dein Proxmox ausgeben. Beim Annehmen wird das gespeicherte SSH-Passwort entfernt.
+		</p>
+		<ClearSecretButton
+			settingKey="proxmox_ssh_host_key"
+			label="Neuen SSH-Schlüssel annehmen"
+			confirmLabel="Wirklich annehmen?"
+			onCleared={() => {}}
+		/>
+	</div>
+
+	<div>
+		<label for="proxmox_token_id"class="block text-sm font-medium text-text-secondary mb-1">API Token ID</label>
 		<input
 			id="proxmox_token_id"
 			type="text"
@@ -110,9 +143,13 @@
 			id="proxmox_token_secret"
 			type="password"
 			bind:value={proxmox_token_secret}
-			placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+			placeholder={tokenSecretStored ? 'gespeichert – leer lassen = unverändert' : 'xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx'}
+			autocomplete="new-password"
 			class="w-full bg-bg-input border border-border text-text-primary rounded-md px-3 py-2 text-sm focus:outline-none focus:ring-1 focus:ring-accent"
 		/>
+		{#if tokenSecretStored}
+			<ClearSecretButton settingKey="proxmox_token_secret" onCleared={() => (tokenSecretStored = false)} />
+		{/if}
 	</div>
 
 	{#if optionsLoading}
@@ -146,7 +183,7 @@
 				{/each}
 			</select>
 		</div>
-	{:else if !proxmox_host || !proxmox_token_id || !proxmox_token_secret}
+	{:else if !proxmox_host || !proxmox_token_id || (!proxmox_token_secret && !tokenSecretStored)}
 		<p class="text-xs text-text-secondary py-2">Storage und Bridge werden nach dem ersten Speichern automatisch geladen.</p>
 	{/if}
 

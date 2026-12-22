@@ -12,6 +12,7 @@
 		prefillIp = '',
 		prefillUsername = '',
 		prefillPassword = '',
+		prefillCredentialId = null,
 		prefillName = '',
 		cameraType = 'mobotix',
 		prefillSerial = '',
@@ -21,6 +22,8 @@
 		prefillIp?: string;
 		prefillUsername?: string;
 		prefillPassword?: string;
+		/** saved login matched by /api/credentials/test; its password stays on the server. */
+		prefillCredentialId?: number | null;
 		prefillName?: string;
 		cameraType?: string;
 		prefillSerial?: string;
@@ -33,6 +36,7 @@
 	let bambuIp = $state(prefillIp);
 	let bambuSerial = $state(prefillSerial);
 	let bambuAccessCode = $state('');
+	let bambuCredentialId = $state<number | null>(null);
 	let bambuModel = $state(prefillModel || 'H2C');
 	let bambuStep = $state<'credentials' | 'preflight' | 'done'>('credentials');
 	// Phase 18 / IN-02: Dedicated name state for the Bambu branch. Previously
@@ -45,10 +49,12 @@
 	function handleBambuCredentialsSubmit(result: {
 		serialNumber: string;
 		accessCode: string;
+		credentialId: number | null;
 		model: string;
 	}) {
 		bambuSerial = result.serialNumber;
 		bambuAccessCode = result.accessCode;
+		bambuCredentialId = result.credentialId;
 		bambuModel = result.model;
 		bambuStep = 'preflight';
 	}
@@ -79,7 +85,7 @@
 					name: bambuName || `Bambu Lab ${bambuSerial.slice(-6)}`,
 					ip: bambuIp,
 					serialNumber: bambuSerial,
-					accessCode: bambuAccessCode,
+					...(bambuAccessCode ? { accessCode: bambuAccessCode } : { credentialId: bambuCredentialId }),
 					model: bambuModel
 				})
 			});
@@ -128,7 +134,7 @@
 	let loading = $state(false);
 	let error = $state<string | null>(null);
 	let cameraId = $state<number | null>(null);
-	let credentialsMatched = $derived(!!(prefillUsername && prefillPassword));
+	let credentialsMatched = $derived(!!(prefillUsername && (prefillPassword || prefillCredentialId)));
 
 	// Auto-start if credentials AND name are pre-filled (matched from presets)
 	// Don't auto-submit without a name — let the user enter it first
@@ -143,6 +149,16 @@
 	let username = $state(prefillUsername);
 	let password = $state(prefillPassword);
 	let name = $state(prefillName);
+
+	// a saved login travels as credentialId. It applies only while
+	// no password is typed and the username is still the saved one.
+	let credentialId = $state<number | null>(prefillCredentialId);
+	let savedUsername = $state(prefillUsername);
+	let usesSaved = $derived(!password && credentialId !== null && username === savedUsername);
+	let hasLogin = $derived(!!username && (!!password || usesSaved));
+	function loginBody(): { username: string; password: string } | { credentialId: number } {
+		return usesSaved && credentialId !== null ? { credentialId } : { username, password };
+	}
 
 	// Transcode params (auto-detected)
 	let width = $state(1280);
@@ -228,7 +244,7 @@
 
 	// Load snapshot from camera
 	async function loadSnapshot() {
-		if (!ip || !username || !password) return;
+		if (!ip || !hasLogin) return;
 		// For Loxone: use the camera ID snapshot endpoint (handles ffmpeg grab)
 		// For Mobotix: use the onboarding snapshot endpoint
 		if (cameraType === 'loxone' && cameraId) {
@@ -244,7 +260,7 @@
 				const res = await fetch('/api/onboarding/snapshot', {
 					method: 'POST',
 					headers: { 'Content-Type': 'application/json' },
-					body: JSON.stringify({ ip, username, password, cameraType })
+					body: JSON.stringify({ ip, ...loginBody(), cameraType })
 				});
 				if (res.ok) {
 					const blob = await res.blob();
@@ -261,7 +277,7 @@
 			return;
 		}
 		// Auto-fetch saved credentials if user left fields empty
-		if (!username || !password) {
+		if (!hasLogin) {
 			try {
 				const credRes = await fetch('/api/credentials/test', {
 					method: 'POST',
@@ -270,14 +286,16 @@
 				});
 				if (credRes.ok) {
 					const credData = await credRes.json();
-					if (credData.success) {
+					if (credData.success && credData.credentialId) {
 						username = credData.username;
-						password = credData.password;
+						password = '';
+						savedUsername = credData.username;
+						credentialId = credData.credentialId;
 					}
 				}
 			} catch { /* ignore */ }
 		}
-		if (!username || !password) {
+		if (!hasLogin) {
 			error = 'Keine Zugangsdaten gefunden — bitte Benutzername und Passwort eingeben';
 			return;
 		}
@@ -293,7 +311,7 @@
 			const res = await fetch('/api/onboarding/save-camera', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ name, ip, username, password, width, height, fps, bitrate, vmid: nextVmid, cameraType })
+				body: JSON.stringify({ name, ip, ...loginBody(), width, height, fps, bitrate, vmid: nextVmid, cameraType })
 			});
 			const data = await res.json();
 			if (!data.success) throw new Error(data.error || 'Kamera konnte nicht gespeichert werden');
@@ -335,7 +353,7 @@
 			const res = await fetch('/api/onboarding/test-connection', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ ip, username, password, cameraType })
+				body: JSON.stringify({ ip, ...loginBody(), cameraType })
 			});
 			const data = await res.json();
 			if (!data.success) throw new Error(data.error || 'Verbindungstest fehlgeschlagen');
@@ -469,7 +487,7 @@
 			if (!data.success) throw new Error(data.error || 'go2rtc Konfiguration fehlgeschlagen');
 
 			flushSubLog();
-			addSubLog(`go2rtc Service läuft auf Port 8554 (RTSP) + 1984 (HTTP/WebRTC)`);
+			addSubLog(`go2rtc Service läuft auf Port 8554 (RTSP)`);
 			addLog(4, 'go2rtc konfigurieren', `go2rtc läuft — liest von nginx @ localhost:8081`, 'done');
 			await runStep5_ConfigureOnvifLoxone();
 		} catch (err: unknown) {
@@ -517,7 +535,7 @@
 		clearSubLog();
 		addLog(6, 'Stream verifizieren', 'Prüfe ob alles läuft...', 'active');
 		startSubLogDrip();
-		addSubLog(`GET http://${containerIp}:1984/api/streams`);
+		addSubLog(`RTSP DESCRIBE rtsp://${containerIp}:8554/${streamName}`);
 		addSubLog(`Prüfe Stream "${streamName}" ...`);
 
 		try {
@@ -587,7 +605,7 @@
 			const data = await res.json();
 			if (!data.success) throw new Error(data.error || 'go2rtc Konfiguration fehlgeschlagen');
 
-			addSubLog(`go2rtc Service läuft auf Port 8554 (RTSP) + 1984 (HTTP/WebRTC)`);
+			addSubLog(`go2rtc Service läuft auf Port 8554 (RTSP)`);
 			addLog(3, 'go2rtc konfigurieren', `go2rtc läuft — MJPEG → H.264 VAAPI @ ${containerIp}:8554`, 'done');
 			await runStep4_ConfigureOnvif();
 		} catch (err: unknown) {
@@ -619,7 +637,7 @@
 		}
 		addSubLog(`config.yaml generieren:`);
 		addSubLog(`  Stream: /${streamName} → localhost:8554`);
-		addSubLog(`  Snapshot: /api/frame.jpeg?src=${streamName} → localhost:1984`);
+		addSubLog(`  Snapshot: Port 8580, nur ${streamName}`);
 		if (cameraType !== 'loxone') {
 			addSubLog(`  Audio: G.711 mulaw, 8kHz, mono`);
 		}
@@ -649,9 +667,9 @@
 		clearSubLog();
 		addLog(5, 'Stream verifizieren', 'Prüfe ob alles läuft...', 'active');
 		startSubLogDrip();
-		addSubLog(`GET http://${containerIp}:1984/api/streams`);
+		addSubLog(`RTSP DESCRIBE rtsp://${containerIp}:8554/${streamName}`);
 		addSubLog(`Prüfe Stream "${streamName}" ...`);
-		addSubLog(`Erwarte: mindestens 1 Producer (ffmpeg/go2rtc)`);
+		addSubLog(`Erwarte: SDP mit Videospur`);
 
 		try {
 			const res = await fetch('/api/onboarding/verify-stream', {
@@ -723,6 +741,7 @@
 					ip={bambuIp}
 					serialNumber={bambuSerial}
 					accessCode={bambuAccessCode}
+					credentialId={bambuCredentialId}
 					model={bambuModel}
 					onDone={handleBambuPreflightDone}
 					onRetry={handleBambuPreflightRetry}

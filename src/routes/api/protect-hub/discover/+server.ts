@@ -4,6 +4,7 @@
 import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { discover } from '$lib/server/orchestration/protect-hub/catalog';
+import { settingsErrorText } from '$lib/server/services/settings';
 
 export const POST: RequestHandler = async () => {
 	try {
@@ -19,7 +20,7 @@ export const POST: RequestHandler = async () => {
 				{
 					ok: false,
 					reason: result.reason,
-					error: result.error.message
+					error: settingsErrorText(result.error, 'Protect-Suche')
 				},
 				{ status }
 			);
@@ -31,7 +32,7 @@ export const POST: RequestHandler = async () => {
 			insertedChannels: result.insertedChannels
 		});
 	} catch (err) {
-		const message = err instanceof Error ? err.message : 'Unknown error';
+		const message = settingsErrorText(err, 'Protect-Suche');
 		return json({ ok: false, error: message }, { status: 500 });
 	}
 };

@@ -4,7 +4,7 @@ import { db } from '$lib/server/db/client';
 import { cameras } from '$lib/server/db/schema';
 import { eq } from 'drizzle-orm';
 import { deleteContainer } from '$lib/server/services/proxmox';
-import { connectToProxmox, executeOnContainer } from '$lib/server/services/ssh';
+import { connectToProxmox, runStaticScript } from '$lib/server/services/ssh';
 
 export const POST: RequestHandler = async ({ params }) => {
 	const cameraId = parseInt(params.id);
@@ -19,7 +19,7 @@ export const POST: RequestHandler = async ({ params }) => {
 			// (prevents "ghost camera" in UniFi Protect after deletion)
 			const ssh = await connectToProxmox();
 			try {
-				await executeOnContainer(ssh, camera.vmid, 'systemctl stop onvif-server go2rtc 2>/dev/null || true');
+				await runStaticScript(ssh, camera.vmid, 'systemctl stop onvif-server go2rtc 2>/dev/null || true');
 			} catch { /* container might not be running */ }
 			ssh.dispose();
 		} catch { /* SSH might not be available */ }

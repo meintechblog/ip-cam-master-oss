@@ -17,15 +17,19 @@ vi.mock('$lib/server/services/bambu-discovery', () => ({
 	BAMBU_MODEL_ALLOWLIST: ['H2C', 'A1']
 }));
 
+// the route resolves saved logins via credential-ref (DB); typed codes never touch it.
+vi.mock('$lib/server/db/client', () => ({ db: { select: vi.fn() } }));
 import { POST } from './+server';
 
 const post = async (body: unknown): Promise<Response> => {
 	const request = new Request('http://localhost/api/onboarding/bambu/preflight', {
 		method: 'POST',
-		headers: { 'Content-Type': 'application/json' },
+		headers: { 'Content-Type': 'application/json', origin: 'http://localhost', 'sec-fetch-site': 'same-origin' },
 		body: JSON.stringify(body)
 	});
-	return (await (POST({ request } as any) as Promise<Response>)) as Response;
+	vi.stubEnv('ORIGIN', 'http://localhost');
+	const url = new URL('http://localhost/api/onboarding/bambu/preflight');
+	return (await (POST({ request, url } as any) as Promise<Response>)) as Response;
 };
 
 describe('POST /api/onboarding/bambu/preflight (Phase 18 / IN-01)', () => {

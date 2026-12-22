@@ -1,6 +1,7 @@
 import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { getProtectStatus } from '$lib/server/services/protect';
+import { settingsErrorText } from '$lib/server/services/settings';
 
 export const GET: RequestHandler = async () => {
 	try {
@@ -20,7 +21,7 @@ export const GET: RequestHandler = async () => {
 			cameras
 		});
 	} catch (err) {
-		const message = err instanceof Error ? err.message : 'Unknown error';
+		const message = settingsErrorText(err, 'Protect-Status');
 		return json({ connected: false, error: message }, { status: 500 });
 	}
 };

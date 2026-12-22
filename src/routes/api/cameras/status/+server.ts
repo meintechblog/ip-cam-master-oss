@@ -5,7 +5,9 @@ import { db } from '$lib/server/db/client';
 import { cameras, cameraOutputs, protectStreamCatalog } from '$lib/server/db/schema';
 import { listContainers } from '$lib/server/services/proxmox';
 import { getSettings } from '$lib/server/services/settings';
-import { decrypt } from '$lib/server/services/crypto';
+import { checkStreamHealth, isGo2rtcUp, type RtspAuth } from '$lib/server/services/go2rtc';
+import { isSetupOutdated } from '$lib/server/services/setup-exposure';
+import { buildRtspAuth } from '$lib/server/services/onboarding';
 import { getProtectStatus } from '$lib/server/services/protect';
 import { getFlappingCameras } from '$lib/server/services/events';
 import { getBambuState } from '$lib/server/services/bambu-mqtt';
@@ -16,7 +18,8 @@ import type {
 	CameraSource,
 	CameraKind,
 	StreamCatalogRow,
-	CameraOutputRow
+	CameraOutputRow,
+	StreamInfo
 } from '$lib/types';
 
 export const GET: RequestHandler = async () => {
@@ -106,54 +109,28 @@ export const GET: RequestHandler = async () => {
 
 				let go2rtcRunning = false;
 				let onvifRunning = false;
-				let streamInfo = null;
-				let connectedClients = 0;
+				let streamInfo: StreamInfo | null = null;
+				// go2rtc no longer registers /api/streams, so consumer
+				// counts (clients, UniFi connections) are unknown -> null, not 0.
+				const connectedClients: number | null = null;
 
 				if (containerIp && containerStatus === 'running') {
-					// Check go2rtc API
-					try {
-						const res = await fetch(`http://${containerIp}:1984/api/streams`, {
-							signal: AbortSignal.timeout(3000)
-						});
-						if (res.ok) {
-							go2rtcRunning = true;
-							const data = await res.json();
-							const stream = data[cam.streamName];
-							if (stream) {
-								const producers = Array.isArray(stream.producers) ? stream.producers.length : 0;
-								const consumerList = Array.isArray(stream.consumers) ? stream.consumers : [];
-								const consumers = consumerList.length;
-								const unifiConnected = consumerList.some(
-									(c: any) => c.user_agent?.includes('ui.com') || c.user_agent?.includes('Media Server') || c.user_agent?.includes('GStreamer')
-								);
-								const unifiStreams = consumerList.filter(
-									(c: any) => c.user_agent?.includes('ui.com') || c.user_agent?.includes('Media Server') || c.user_agent?.includes('GStreamer')
-								).length;
-								// Extract video codec from first video producer, audio from audio producer
-							const videoProducer = stream.producers?.find((p: any) =>
-								p.medias?.some((m: string) => m.includes('video'))
-							);
-							const audioProducer = stream.producers?.find((p: any) =>
-								p.medias?.some((m: string) => m.includes('audio'))
-							);
-							const audioCodec = audioProducer?.medias
-								?.find((m: string) => m.includes('audio'))
-								?.match(/audio,\s*\w+,\s*(.+)/)?.[1] || null;
-
-							streamInfo = {
-								active: producers > 0,
-								codec: videoProducer?.medias?.find((m: string) => m.includes('video'))?.match(/video,\s*\w+,\s*(.+)/)?.[1] || stream.producers?.[0]?.codec || null,
-								audioCodec,
-								producers,
-								resolution: videoProducer?.resolution || stream.producers?.[0]?.resolution || null
-							};
-								connectedClients = consumers;
-								(streamInfo as any).unifiConnected = unifiConnected;
-								(streamInfo as any).unifiStreams = unifiStreams;
-							}
+					// Liveness via RTSP OPTIONS.
+					go2rtcRunning = await isGo2rtcUp(containerIp, 3000);
+					if (go2rtcRunning && cam.streamName) {
+						// Stream state via RTSP DESCRIBE against go2rtc :8554 with the
+						// credentials of its rtsp: block; the result never carries them.
+						let rtspAuth: RtspAuth | undefined;
+						try {
+							rtspAuth = buildRtspAuth(cam);
+						} catch {
+							rtspAuth = undefined;
 						}
-					} catch {
-						// go2rtc not reachable
+						streamInfo = {
+							...(await checkStreamHealth(containerIp, cam.streamName, rtspAuth, 3000)),
+							unifiConnected: null,
+							unifiStreams: null
+						};
 					}
 
 					// Check ONVIF server (port 8899)
@@ -170,22 +147,11 @@ export const GET: RequestHandler = async () => {
 					}
 				}
 
-				// v1.3 Phase 22 CR-01 fix — only build cameraWebUrl (which embeds the
-				// decrypted plaintext camera password) for managed cams. External Protect
-				// cams have no valid managed credentials in `cameras` (the catalog upsert
-				// stores whatever Protect provides, which may be empty/UDM admin) and the
-				// ExternalCamCard never renders this field, so omitting it removes the
-				// credential leak from every /api/cameras/status poll. external_archived
-				// is also excluded for the same reason.
-				let cameraWebUrl: string | null = null;
-				if (cam.source !== 'external' && cam.source !== 'external_archived') {
-					try {
-						const decryptedPass = decrypt(cam.password);
-						cameraWebUrl = `http://${cam.username}:${encodeURIComponent(decryptedPass)}@${cam.ip}`;
-					} catch {
-						cameraWebUrl = `http://${cam.ip}`;
-					}
-				}
+				// the link to the camera web UI never carries
+				// credentials; the browser asks for the login itself. Only managed cams
+				// get the link (ExternalCamCard never renders it).
+				const cameraWebUrl: string | null =
+					cam.source !== 'external' && cam.source !== 'external_archived' ? `http://${cam.ip}` : null;
 
 				return {
 					id: cam.id,
@@ -209,9 +175,8 @@ export const GET: RequestHandler = async () => {
 					streamInfo,
 					connectedClients,
 					snapshotUrl: `/api/cameras/${cam.id}/snapshot`,
-					go2rtcWebUrl: containerIp
-						? `http://${containerIp}:1984`
-						: null,
+					// A row without the login flag is a setup from before, also while the container is off.
+					setupOutdated: containerIp ? !cam.rtspAuthEnabled || isSetupOutdated(cam.id) : false,
 					cameraModel: null,
 					firmwareVersion: null,
 					liveFps: null,

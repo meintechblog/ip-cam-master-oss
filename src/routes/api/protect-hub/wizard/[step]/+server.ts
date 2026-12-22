@@ -10,6 +10,7 @@
 import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { setPointer } from '$lib/server/orchestration/protect-hub/wizard-state';
+import { settingsErrorText } from '$lib/server/services/settings';
 
 export const POST: RequestHandler = async ({ params }) => {
 	const step = Number(params.step);
@@ -20,7 +21,7 @@ export const POST: RequestHandler = async ({ params }) => {
 		setPointer(step);
 		return json({ ok: true, step });
 	} catch (err) {
-		const message = err instanceof Error ? err.message : 'Unknown error';
+		const message = settingsErrorText(err, 'Assistent-Schritt');
 		return json({ ok: false, error: message }, { status: 500 });
 	}
 };

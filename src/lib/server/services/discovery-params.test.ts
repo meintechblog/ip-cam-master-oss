@@ -26,6 +26,18 @@ describe('parseScanParams', () => {
 		expect(() => p(`?subnet=${encodeURIComponent(subnet)}`)).toThrow();
 	});
 
+	// the scan must not reach out of the local network
+	it.each(['8.8.8', '172.15.0', '172.32.0', '192.167.1', '193.168.1', '11.0.0', '127.0.0', '0.0.0', '100.64.0', '224.0.0', '255.255.255'])(
+		'rejects %s (not a private network)',
+		(subnet) => {
+			expect(() => p(`?subnet=${subnet}`)).toThrow();
+		}
+	);
+
+	it.each(['10.0.0', '172.16.0', '172.31.255', '192.168.3', '169.254.7'])('accepts the private network %s', (subnet) => {
+		expect(p(`?subnet=${subnet}`).subnet).toBe(subnet);
+	});
+
 	it.each([
 		['0', '10'],
 		['1', '255'],

@@ -55,13 +55,13 @@ function makeVersion(overrides: Partial<VersionInfo> = {}): VersionInfo {
 	};
 }
 
-function buildEvent(body: unknown = {}, host = '127.0.0.1') {
+function buildEvent(body: unknown = {}, host = '127.0.0.1', client = '127.0.0.1') {
 	const request = new Request('http://localhost/api/update/run', {
 		method: 'POST',
 		headers: { 'content-type': 'application/json', host },
 		body: JSON.stringify(body)
 	});
-	return { request } as unknown as Parameters<typeof POST>[0];
+	return { request, getClientAddress: () => client } as unknown as Parameters<typeof POST>[0];
 }
 
 describe('POST /api/update/run', () => {
@@ -81,6 +81,17 @@ describe('POST /api/update/run', () => {
 		expect(res.status).toBe(403);
 		const body = await res.json();
 		expect(body).toEqual({ error: 'localhost_only' });
+	});
+
+	it.each([
+		['LAN client with Host: localhost', 'localhost', '192.168.1.10'],
+		['LAN client with Host: 127.0.0.1', '127.0.0.1', '::ffff:192.168.1.10'],
+		['no client address', '127.0.0.1', '']
+	])('%s → 403, nothing spawned', async (_n, host, client) => {
+		const res = await POST(buildEvent({}, host, client));
+		expect(res.status).toBe(403);
+		expect(await res.json()).toEqual({ error: 'localhost_only' });
+		expect(spawnUpdateRun).not.toHaveBeenCalled();
 	});
 
 	it('returns 400 dev_mode when getCurrentVersion().isDev', async () => {

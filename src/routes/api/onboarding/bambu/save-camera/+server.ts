@@ -1,3 +1,4 @@
+import { PRIVATE_ONLY_ERROR } from '$lib/server/camera-http';
 import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { db } from '$lib/server/db/client';
@@ -6,6 +7,8 @@ import { eq } from 'drizzle-orm';
 import { encrypt } from '$lib/server/services/crypto';
 import { BAMBU_MODEL_ALLOWLIST, normalizeBambuModel } from '$lib/server/services/bambu-discovery';
 import { CAMERA_STATUS } from '$lib/types';
+import { resolveBambuCredential } from '$lib/server/services/credential-ref';
+import { forbiddenJson, isSameOrigin } from '$lib/server/same-origin';
 
 // Bambu cameras are saved BEFORE LXC provisioning (Phase 12 will create the
 // container and update vmid). vmid=0 is the sentinel for "awaiting provisioning".
@@ -28,8 +31,17 @@ function isValidIPv4(value: string): boolean {
 	});
 }
 
-export const POST: RequestHandler = async ({ request }) => {
-	const { name, ip, serialNumber, accessCode, model } = await request.json();
+export const POST: RequestHandler = async ({ request, url, locals }) => {
+	if (!isSameOrigin(request, url)) return forbiddenJson({ success: false, error: 'Nicht erlaubt' }); // no-store
+	const body = (await request.json().catch(() => ({}))) as Record<string, any>;
+	const { name, ip, model } = body;
+	// typed access code or saved Bambu login by credentialId.
+	const cred = resolveBambuCredential(body, ip, locals); // saved login only for a private IP
+	if (!cred.ok && (cred.status !== 400 || cred.error === PRIVATE_ONLY_ERROR)) {
+		return json({ success: false, error: cred.error }, { status: cred.status });
+	}
+	const serialNumber = cred.ok ? cred.serialNumber : '';
+	const accessCode = cred.ok ? cred.accessCode : '';
 
 	if (!name || !ip || !serialNumber || !accessCode) {
 		return json(

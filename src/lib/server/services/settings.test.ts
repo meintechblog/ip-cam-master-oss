@@ -52,7 +52,7 @@ vi.mock('$env/dynamic/private', () => ({
 	}
 }));
 
-import { getSetting, getSettings, saveSetting, saveSettings } from './settings';
+import { getSetting, getSettings, saveSetting, saveSettings, settingsErrorText } from './settings';
 
 describe('settings service', () => {
 	beforeEach(() => {
@@ -133,5 +133,35 @@ describe('settings service', () => {
 
 		const decrypted = await getSetting('unifi_password');
 		expect(decrypted).toBe('secret123');
+	});
+});
+
+describe('settingsErrorText', () => {
+	beforeEach(() => {
+		testSqlite.exec('DELETE FROM settings');
+	});
+
+	it('answers a fixed text and logs the detail without any stored secret', async () => {
+		await saveSetting('unifi_username', 'protectleser');
+		await saveSetting('unifi_password', 'Uni Fi/Pw+1');
+		await saveSetting('udm_ssh_password', 'udm-geheim-7');
+		await saveSetting('proxmox_token_secret', 'tok-0815');
+		const basic = Buffer.from('protectleser:Uni Fi/Pw+1').toString('base64');
+		const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+		try {
+			const err = new Error(
+				`login failed for protectleser:Uni Fi/Pw+1 url=https://x/?p=Uni%20Fi%2FPw%2B1 ssh=udm-geheim-7 tok=tok-0815 b64=${basic}`
+			);
+			const text = settingsErrorText(err, 'Protect-Suche');
+			expect(text).toBe('Protect-Suche fehlgeschlagen – Details im Server-Log');
+			const logged = log.mock.calls.map((c) => c.join(' ')).join('\n');
+			expect(logged).toContain('[Protect-Suche] failed');
+			expect(logged).toContain('login failed');
+			for (const leak of ['Uni Fi/Pw+1', 'Uni%20Fi%2FPw%2B1', 'udm-geheim-7', 'tok-0815', basic]) {
+				expect(logged).not.toContain(leak);
+			}
+		} finally {
+			log.mockRestore();
+		}
 	});
 });

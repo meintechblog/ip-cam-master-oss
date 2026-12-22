@@ -3,10 +3,9 @@ import type { RequestHandler } from './$types';
 import { db } from '$lib/server/db/client';
 import { credentials } from '$lib/server/db/schema';
 import { decrypt } from '$lib/server/services/crypto';
-import { exec } from 'node:child_process';
-import { promisify } from 'node:util';
-
-const execAsync = promisify(exec);
+import { basicStatus, isPrivateAddress, isValidHost, PRIVATE_ONLY_ERROR } from '$lib/server/camera-http';
+import { forbiddenJson, isSameOrigin } from '$lib/server/same-origin';
+import { SAVED_LOGIN_NEEDS_AUTH, savedLoginsAllowed } from '$lib/server/services/credential-ref';
 
 /**
  * Try saved credentials against a camera IP.
@@ -14,11 +13,29 @@ const execAsync = promisify(exec);
  * Credentials whose name contains the camera type keyword are tried first,
  * reducing failed auth attempts that can lock out devices (e.g. Loxone Intercom).
  */
-export const POST: RequestHandler = async ({ request }) => {
-	const { ip, cameraType } = await request.json();
+export const POST: RequestHandler = async ({ request, url, locals }) => {
+	if (!isSameOrigin(request, url)) return forbiddenJson({ success: false, error: 'Nicht erlaubt' }); // no-store
+	// saved logins are only used in a request with a login; without one the
+	// wizard falls back to typing.
+	if (!savedLoginsAllowed(locals)) return forbiddenJson({ success: false, error: SAVED_LOGIN_NEEDS_AUTH });
+	let body: Record<string, unknown>;
+	try {
+		body = await request.json();
+	} catch {
+		return json({ success: false, error: 'Ungültige Daten' }, { status: 400 }); // no 500
+	}
+	const ip = body?.ip;
+	const cameraType = typeof body?.cameraType === 'string' ? body.cameraType : undefined;
 	if (!ip) return json({ success: false, error: 'IP erforderlich' }, { status: 400 });
 
-	const allRows = db.select().from(credentials).all() as any[];
+	if (!isValidHost(ip)) return json({ success: false, error: 'Invalid IP or hostname' }, { status: 400 });
+	// every login tried here is a saved one, so only private IP literals.
+	if (!isPrivateAddress(ip)) return json({ success: false, error: PRIVATE_ONLY_ERROR }, { status: 400 });
+
+	// Bambu rows hold an access code, not a camera login.
+	const allRows = (db.select().from(credentials).all() as any[]).filter(
+		(r) => (r.type || 'mobotix') === 'mobotix'
+	);
 
 	// Sort: matching type first (by name keyword), then by priority
 	const rows = allRows.sort((a, b) => {
@@ -46,27 +63,19 @@ export const POST: RequestHandler = async ({ request }) => {
 					// MJPEG streams never complete — use longer max-time to allow slow devices
 					// (Loxone Intercom can take 5-8s to return HTTP headers)
 					const isMjpeg = endpoint.includes('mjpg');
-					const connectTimeout = isMjpeg ? 5 : 3;
 					const maxTime = isMjpeg ? 10 : 3;
 					let stdout = '';
 					try {
-						const result = await execAsync(
-							`curl -s --basic -u "${row.username}:${password}" "http://${ip}${endpoint}" --connect-timeout ${connectTimeout} --max-time ${maxTime} -o /dev/null -w "%{http_code}"`,
-							{ timeout: (maxTime + 5) * 1000, encoding: 'utf-8' }
-						);
-						stdout = result.stdout;
-					} catch (e: unknown) {
-						// curl exits 28 on timeout for streaming — check stdout anyway
-						stdout = (e as any)?.stdout || '';
-					}
+						stdout = await basicStatus(ip, endpoint, row.username, password, maxTime * 1000);
+					} catch { /* try next endpoint */ }
 					const code = stdout.trim();
 					if (code === '200' || code === '206') {
+						// id instead of the secret; callers send credentialId on.
 						return json({
 							success: true,
 							credentialId: row.id,
 							name: row.name,
-							username: row.username,
-							password
+							username: row.username
 						});
 					}
 				} catch { /* try next endpoint */ }
@@ -82,13 +91,12 @@ export const POST: RequestHandler = async ({ request }) => {
 		const bestMatch = rows.find(r => typeMatchScore(r.name, cameraType) > 0);
 		if (bestMatch) {
 			try {
-				const password = decrypt(bestMatch.password);
+				decrypt(bestMatch.password); // only proves the row is readable
 				return json({
 					success: true,
 					credentialId: bestMatch.id,
 					name: bestMatch.name,
 					username: bestMatch.username,
-					password,
 					untested: true
 				});
 			} catch { /* decryption failed */ }

@@ -44,9 +44,9 @@
 
 <div>
 	{#if activeTab === 'Proxmox'}
-		<ProxmoxTab initialValues={data.proxmox} />
+		<ProxmoxTab initialValues={data.proxmox} secretsSet={data.proxmoxSecretsSet} />
 	{:else if activeTab === 'UniFi'}
-		<UnifiTab initialValues={data.unifi} udmSshKeyPath={data.udmSshKeyPath} udmSshPassword={data.udmSshPassword} />
+		<UnifiTab initialValues={data.unifi} secretsSet={data.unifiSecretsSet} udmSshKeyPath={data.udmSshKeyPath} udmSshPasswordSet={data.udmSshPasswordSet} />
 	{:else if activeTab === 'Protect Hub'}
 		<ProtectHubTab hub={data.protectHub} hubState={data.hubState} {switchTab} />
 	{:else if activeTab === 'Credentials'}

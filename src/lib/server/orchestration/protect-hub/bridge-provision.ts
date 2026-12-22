@@ -20,6 +20,7 @@ import {
 import {
 	connectToProxmox,
 	executeOnContainer,
+	runStaticScript,
 	pushFileToContainer,
 	waitForContainerReady
 } from '$lib/server/services/ssh';
@@ -114,7 +115,7 @@ export async function provisionBridge(): Promise<ProvisionResult> {
 		if (!templateVmid) {
 			const commands = getInstallCommands(false);
 			for (const cmd of commands) {
-				const result = await executeOnContainer(ssh, vmid, cmd);
+				const result = await runStaticScript(ssh, vmid, cmd);
 				if (result.code !== 0) {
 					throw new Error(`Install command failed: ${cmd}\nstderr: ${result.stderr}`);
 				}
@@ -123,7 +124,7 @@ export async function provisionBridge(): Promise<ProvisionResult> {
 
 		// Deploy go2rtc config
 		const config = generateBridgeConfig();
-		await executeOnContainer(ssh, vmid, 'mkdir -p /etc/go2rtc');
+		await executeOnContainer(ssh, vmid, ['mkdir', '-p', '/etc/go2rtc']);
 		await pushFileToContainer(ssh, vmid, config, '/etc/go2rtc/go2rtc.yaml');
 
 		// Deploy systemd unit
@@ -134,7 +135,7 @@ export async function provisionBridge(): Promise<ProvisionResult> {
 		// so we must `restart` to force the process to re-read /etc/go2rtc/go2rtc.yaml.
 		// Without this, the bridge serves whatever streams the source template was
 		// configured for instead of our hello-world `test:` stream.
-		await executeOnContainer(
+		await runStaticScript(
 			ssh,
 			vmid,
 			'systemctl daemon-reload && systemctl enable go2rtc && systemctl restart go2rtc'
@@ -143,7 +144,7 @@ export async function provisionBridge(): Promise<ProvisionResult> {
 		// Poll for container IP
 		let containerIp: string | null = null;
 		for (let i = 0; i < IP_POLL_ATTEMPTS; i++) {
-			const ipResult = await executeOnContainer(ssh, vmid, 'hostname -I');
+			const ipResult = await executeOnContainer(ssh, vmid, ['hostname', '-I']);
 			const ip = ipResult.stdout.trim().split(/\s+/)[0];
 			if (ip && /^\d+\.\d+\.\d+\.\d+$/.test(ip)) {
 				containerIp = ip;
@@ -160,7 +161,8 @@ export async function provisionBridge(): Promise<ProvisionResult> {
 		try {
 			const controller = new AbortController();
 			const timeout = setTimeout(() => controller.abort(), 5000);
-			await fetch(`http://${containerIp}:1984/api/streams`, { signal: controller.signal });
+			// /api (version info) - /api/streams is not registered.
+			await fetch(`http://${containerIp}:1984/api`, { signal: controller.signal });
 			clearTimeout(timeout);
 		} catch {
 			throw new Error(`go2rtc not responding on ${containerIp}:1984`);

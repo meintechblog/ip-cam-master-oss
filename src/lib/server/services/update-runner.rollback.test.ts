@@ -77,6 +77,8 @@ describe('scripts/update.sh static invariants (Phase 24, 9-stage)', () => {
 
 	it('drain stage POSTs to /api/internal/prepare-for-shutdown', () => {
 		expect(script).toContain('/api/internal/prepare-for-shutdown');
+		// a redirect to the login page is no drain (curl -f accepts 3xx).
+		expect(script).toContain('[ "$DRAIN_CODE" = "200" ]');
 	});
 
 	it('verify stage polls /api/version', () => {
@@ -89,8 +91,9 @@ describe('scripts/update.sh static invariants (Phase 24, 9-stage)', () => {
 		expect(script).toContain("--exclude='build'");
 	});
 
-	it('install stage skips npm ci when lockfile + package.json unchanged', () => {
-		expect(script).toMatch(/Dependencies unchanged — skipping npm ci/);
+	// never skipped any more, see update-install-stage.test.ts
+	it('install stage always runs npm ci', () => {
+		expect(script).not.toMatch(/skipping npm ci/);
 	});
 
 	it('state.json is mutated via Python3 tmp+rename', () => {

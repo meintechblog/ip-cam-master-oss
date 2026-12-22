@@ -1,6 +1,7 @@
 import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { fetchRawProtectLogs } from '$lib/server/services/udm-logs';
+import { logRedactor, redactLogText } from '$lib/server/services/log-redact';
 
 export const GET: RequestHandler = async ({ url }) => {
 	const linesParam = url.searchParams.get('lines');
@@ -11,11 +12,12 @@ export const GET: RequestHandler = async ({ url }) => {
 	if (lines < 1) lines = 1;
 
 	try {
-		const logs = await fetchRawProtectLogs(lines);
+		const raw = await fetchRawProtectLogs(lines);
+		const logs = logRedactor()(raw); // no login in YOLO mode
 		const actualLines = logs.split('\n').filter((l) => l.trim()).length;
 		return json({ logs, lines: actualLines });
 	} catch (err) {
 		const message = err instanceof Error ? err.message : 'Unknown error';
-		return json({ error: message, logs: '' }, { status: 500 });
+		return json({ error: redactLogText(message), logs: '' }, { status: 500 });
 	}
 };

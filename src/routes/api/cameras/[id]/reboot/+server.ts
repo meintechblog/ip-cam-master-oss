@@ -4,10 +4,7 @@ import { db } from '$lib/server/db/client';
 import { cameras } from '$lib/server/db/schema';
 import { eq } from 'drizzle-orm';
 import { decrypt } from '$lib/server/services/crypto';
-import { exec } from 'node:child_process';
-import { promisify } from 'node:util';
-
-const execAsync = promisify(exec);
+import { basicStatus, basicText, isValidHost } from '$lib/server/camera-http';
 
 export const POST: RequestHandler = async ({ params }) => {
 	const cameraId = parseInt(params.id);
@@ -17,15 +14,14 @@ export const POST: RequestHandler = async ({ params }) => {
 		return json({ success: false, error: 'Kamera nicht gefunden' }, { status: 404 });
 	}
 
+	if (!isValidHost(camera.ip)) return json({ success: false, error: 'Invalid IP or hostname' }, { status: 400 });
+
 	try {
 		const password = decrypt(camera.password);
 
 		if (camera.camera_type === 'loxone') {
 			// Loxone Intercom reboot via /dev/sys/reboot
-			const { stdout } = await execAsync(
-				`curl -s --basic -u "${camera.username}:${password}" "http://${camera.ip}/dev/sys/reboot" --max-time 5`,
-				{ timeout: 8000, encoding: 'utf-8' }
-			);
+			const stdout = await basicText(camera.ip, '/dev/sys/reboot', camera.username, password, 5000);
 
 			if (stdout.includes('reboot')) {
 				return json({ success: true });
@@ -34,20 +30,14 @@ export const POST: RequestHandler = async ({ params }) => {
 		}
 
 		// Mobotix reboot via HTTP API
-		const { stdout } = await execAsync(
-			`curl -s --basic -u "${camera.username}:${password}" "http://${camera.ip}/admin/rcontrol?action=reboot" --max-time 5`,
-			{ timeout: 8000, encoding: 'utf-8' }
-		);
+		const stdout = await basicText(camera.ip, '/admin/rcontrol?action=reboot', camera.username, password, 5000);
 
 		if (stdout.includes('OK') || stdout.includes('Reboot')) {
 			return json({ success: true });
 		}
 
 		// Fallback endpoint
-		const { stdout: stdout2 } = await execAsync(
-			`curl -s --basic -u "${camera.username}:${password}" "http://${camera.ip}/control/rcontrol?action=reboot" --max-time 5 -o /dev/null -w "%{http_code}"`,
-			{ timeout: 8000, encoding: 'utf-8' }
-		);
+		const stdout2 = await basicStatus(camera.ip, '/control/rcontrol?action=reboot', camera.username, password, 5000);
 
 		if (stdout2.trim() === '200') {
 			return json({ success: true });
